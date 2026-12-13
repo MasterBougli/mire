@@ -115,8 +115,10 @@ color [r,g,b], opacity 0-1, thickness, length, gap, arms [haut,droite,bas,gauche
 size, radius, filled, round, outline, outline_thickness, outline_color, outline_opacity, \
 offset_x, offset_y, rotation (degrés), antialias, anim {effect (None|Spread|Move|Pulse|Rotate|\
 Blink|Rainbow|Appear|Disappear), trigger (Always|LeftHeld|RightHeld), amount, move_x, move_y \
-(négatif = vers le haut), duration_ms, return_ms, per_arm, arm_gap [4], arm_length [4]}. \
-Les tailles sont en pixels de l'écran.";
+(négatif = vers le haut), duration_ms, return_ms, delay_ms (temps de clic maintenu avant que \
+l'effet démarre), curve (Smooth|Linear|Snap|Bounce), per_arm, arm_gap [4], arm_length [4], \
+arm_dx [4], arm_dy [4] (déplacement de chaque branche, négatif = vers la gauche / le haut)}. \
+Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l'écran.";
     json!([
         {
             "name": "get_state",
@@ -225,6 +227,32 @@ Les tailles sont en pixels de l'écran.";
             "inputSchema": { "type": "object", "properties": { "profile": profile_arg() }, "required": ["profile"] }
         },
         {
+            "name": "import_code",
+            "title": "Importer un code de réticule",
+            "description": "Importe un code de partage Mire (MIRE1:…) ou un code de réticule Valorant \
+    (0;P;…). Crée un nouveau profil et l'active, ou remplace les calques du profil actif (replace).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "replace": { "type": "boolean", "description": "Remplace les calques du profil actif au lieu de créer un profil." }
+                },
+                "required": ["code"]
+            }
+        },
+        {
+            "name": "update_options",
+            "title": "Modifier les options",
+            "description": "Modifie les options générales (fusion des champs donnés). Champs : visible, \
+    ads_mode (Off|Hold|Toggle), game_only (n'afficher le réticule que si le jeu est au premier plan), \
+    game_titles (morceaux du titre de la fenêtre du jeu), start_with_windows, start_minimized, monitor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "changes": { "type": "object" } },
+                "required": ["changes"]
+            }
+        },
+        {
             "name": "set_visible",
             "title": "Afficher / masquer",
             "description": "Affiche ou masque le réticule de l'overlay.",
@@ -243,7 +271,8 @@ Les tailles sont en pixels de l'écran.";
                     "layer": { "type": "integer", "minimum": 0, "description": "Calque sélectionné dans l'éditeur." },
                     "scroll": { "type": "number", "minimum": 0, "description": "Défilement de la zone principale (points)." },
                     "expand_all": { "type": "boolean", "description": "Déplie toutes les sections." },
-                    "open_add_menu": { "type": "boolean", "description": "Ouvre le menu « + Ajouter »." }
+                    "open_add_menu": { "type": "boolean", "description": "Ouvre le menu « + Ajouter »." },
+                    "hover_preset": { "type": "integer", "minimum": 0, "description": "Bibliothèque : anime la vignette de ce réticule (index de list_presets), comme au survol." }
                 },
                 "required": ["page"]
             },
@@ -271,6 +300,8 @@ fn call(params: &Value) -> Value {
         "remove_layer" => remove_layer(&args),
         "set_active_profile" => set_active_profile(&args),
         "set_visible" => set_visible(&args),
+        "import_code" => import_code(&args),
+        "update_options" => update_options(&args),
         "ui_screenshot" => ui_screenshot(&args),
         _ => Err(format!("outil inconnu : {name}")),
     };
@@ -335,8 +366,14 @@ fn layer_index(cfg: &Config, p: usize, args: &Value) -> Result<usize, String> {
 }
 
 /// Enregistre et prévient l'overlay ; la fenêtre de réglages suit le fichier.
+///
+/// Quand l'overlay tourne, c'est lui qui écrit le fichier : ce serveur peut être lancé
+/// depuis une application empaquetée qui ne voit qu'une copie privée de %APPDATA%.
 fn commit(mut cfg: Config) -> Result<Config, String> {
     cfg.sanitize();
+    if win::send_config_to_host(&cfg, true) {
+        return Ok(cfg);
+    }
     cfg.save()
         .map_err(|e| format!("enregistrement impossible : {e}"))?;
     win::post_host(win::WM_MIRE_RELOAD, 0);
@@ -385,6 +422,8 @@ fn get_state() -> ToolResult {
         "options": {
             "monitor": cfg.options.monitor,
             "ads_mode": cfg.options.ads_mode,
+            "game_only": cfg.options.game_only,
+            "game_titles": cfg.options.game_titles,
             "start_with_windows": cfg.options.start_with_windows,
             "hotkeys": {
                 "toggle": cfg.options.hotkeys.toggle.map(|h| h.label()),
@@ -579,6 +618,48 @@ fn set_visible(args: &Value) -> ToolResult {
     } else {
         "Réticule masqué."
     })])
+}
+
+fn import_code(args: &Value) -> ToolResult {
+    let code = args
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or("code manquant")?;
+    let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    let profile = Profile::from_any_code(code)?;
+    let mut cfg = Config::load();
+    let n = profile.layers.len();
+    let msg = if replace {
+        cfg.profile_mut().layers = profile.layers;
+        format!(
+            "{n} calque(s) importé(s) dans le profil « {} ».",
+            cfg.profile().name
+        )
+    } else {
+        let name = profile.name.clone();
+        cfg.profiles.push(profile);
+        cfg.active = cfg.profiles.len() - 1;
+        format!("Profil « {name} » créé ({n} calque(s)) et activé.")
+    };
+    commit(cfg)?;
+    Ok(vec![text(msg)])
+}
+
+fn update_options(args: &Value) -> ToolResult {
+    let changes = args.get("changes").ok_or("changes manquant")?;
+    if !changes.is_object() {
+        return Err("changes doit être un objet".into());
+    }
+    let mut cfg = Config::load();
+    let mut v = serde_json::to_value(&cfg.options).map_err(|e| e.to_string())?;
+    merge(&mut v, changes, "")?;
+    cfg.options = serde_json::from_value(v).map_err(|e| format!("valeur invalide : {e}"))?;
+    let cfg = commit(cfg)?;
+    let mut v = serde_json::to_value(&cfg.options).map_err(|e| e.to_string())?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("hotkeys");
+    }
+    Ok(vec![text(format!("Options mises à jour :\n{}", pretty(&v)))])
 }
 
 // --- Rendu ------------------------------------------------------------------
@@ -778,6 +859,10 @@ fn ui_screenshot(args: &Value) -> ToolResult {
             .get("open_add_menu")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        hover_preset: args
+            .get("hover_preset")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize),
     };
     let _ = std::fs::remove_file(uictl::response_path());
     let json = serde_json::to_vec(&req).map_err(|e| e.to_string())?;

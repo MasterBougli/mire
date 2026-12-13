@@ -26,6 +26,9 @@ pub struct LayerFx {
     pub arm_gap: [f32; 4],
     /// Longueur ajoutée à chaque branche.
     pub arm_len: [f32; 4],
+    /// Déplacement de chaque branche (x, y).
+    pub arm_dx: [f32; 4],
+    pub arm_dy: [f32; 4],
 }
 
 impl Default for LayerFx {
@@ -40,6 +43,8 @@ impl Default for LayerFx {
             hue: None,
             arm_gap: [0.0; 4],
             arm_len: [0.0; 4],
+            arm_dx: [0.0; 4],
+            arm_dy: [0.0; 4],
         }
     }
 }
@@ -53,8 +58,38 @@ pub struct Input {
 
 #[derive(Clone, Copy, Default)]
 struct AnimState {
+    /// Avancement linéaire de 0 (repos) à 1 (effet complet).
     p: f32,
+    /// Vrai pendant la montée, faux pendant le retour.
+    rising: bool,
+    /// Temps passé bouton enfoncé (pour le délai de déclenchement), en ms.
+    held_ms: f32,
     angle: f32,
+    /// Faux tant que l'animation évolue d'elle-même (montée, retour, boucle…).
+    settled: bool,
+    /// Écart à rattraper quand l'intensité au changement de sens est hors de portée de
+    /// la nouvelle courbe (rebond relâché pendant son dépassement) : il s'estompe
+    /// progressivement au lieu de créer un saut.
+    bias: f32,
+    bias_from: f32,
+}
+
+impl AnimState {
+    fn intensity(&self, c: Curve) -> f32 {
+        let base = shaped(c, self.p, self.rising);
+        if self.bias == 0.0 {
+            return base;
+        }
+        let (left, span) = if self.rising {
+            (1.0 - self.p, 1.0 - self.bias_from)
+        } else {
+            (self.p, self.bias_from)
+        };
+        if span <= 1e-6 {
+            return base;
+        }
+        base + self.bias * (left / span).clamp(0.0, 1.0)
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +116,57 @@ impl Animator {
             .map(|(l, st)| animate(l, st, input, dt, t))
             .collect()
     }
+
+    /// Vrai si une animation est en cours : il faut redessiner à chaque image.
+    /// Faux quand tout est au repos : seul un clic peut alors changer l'affichage.
+    pub fn busy(&self, layers: &[Layer]) -> bool {
+        layers
+            .iter()
+            .zip(&self.states)
+            .any(|(l, st)| l.visible && !st.settled)
+            || self.states.len() != layers.len()
+    }
+}
+
+/// Courbe d'animation appliquée à un avancement `x` entre 0 et 1.
+pub fn ease(c: Curve, x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    match c {
+        Curve::Smooth => x * x * (3.0 - 2.0 * x),
+        Curve::Linear => x,
+        Curve::Snap => 1.0 - (1.0 - x).powi(3),
+        Curve::Bounce => {
+            // Dépassement d'environ 10 % puis retour à la cible.
+            let (c1, c3) = (1.70158, 2.70158);
+            let y = x - 1.0;
+            1.0 + c3 * y * y * y + c1 * y * y
+        }
+    }
+}
+
+/// Intensité affichée : la courbe à l'aller, la courbe inversée au retour
+/// (le retour part lui aussi vite avec « Coup sec »).
+fn shaped(c: Curve, p: f32, rising: bool) -> f32 {
+    if rising {
+        ease(c, p)
+    } else {
+        1.0 - ease(c, 1.0 - p)
+    }
+}
+
+/// Avancement qui donne l'intensité `k` dans le sens indiqué (pour changer de sens
+/// en cours de route sans saut).
+fn invert(c: Curve, k: f32, rising: bool) -> f32 {
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if shaped(c, mid, rising) < k {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.0
 }
 
 /// Vrai si au moins un calque visible est animé.
@@ -110,16 +196,16 @@ pub fn fx_at(layers: &[Layer], input: Input, progress: f32) -> Vec<LayerFx> {
             let t = (p * up * total / 1000.0) as f64;
             let mut st = AnimState {
                 p: if held { p } else { 0.0 },
+                rising: true,
+                held_ms: f32::MAX,
                 angle: a.amount * p,
+                settled: true,
+                bias: 0.0,
+                bias_from: 0.0,
             };
             animate(l, &mut st, input, 0.0, t)
         })
         .collect()
-}
-
-fn smooth(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
 }
 
 fn animate(l: &Layer, st: &mut AnimState, input: Input, dt: f32, t: f64) -> LayerFx {
@@ -127,22 +213,45 @@ fn animate(l: &Layer, st: &mut AnimState, input: Input, dt: f32, t: f64) -> Laye
     let mut fx = LayerFx::default();
     if a.effect == Effect::None {
         st.p = 0.0;
+        st.settled = true;
         return fx;
     }
     let always = a.trigger == Trigger::Always;
-    let held = match a.trigger {
+    let pressed = match a.trigger {
         Trigger::Always => true,
         Trigger::LeftHeld => input.left,
         Trigger::RightHeld => input.right,
     };
+    // Délai : l'effet ne démarre qu'après `delay_ms` de bouton maintenu (un tir isolé
+    // ne déclenche rien).
+    if pressed && !always {
+        st.held_ms += dt * 1000.0;
+    } else {
+        st.held_ms = 0.0;
+    }
+    let waiting = pressed && !always && st.held_ms < a.delay_ms;
+    let held = pressed && !waiting;
+
     if always {
         st.p = 1.0;
-    } else if held {
-        st.p = (st.p + dt * 1000.0 / a.duration_ms.max(1.0)).min(1.0);
+        st.rising = true;
+        st.bias = 0.0;
     } else {
-        st.p = (st.p - dt * 1000.0 / a.return_ms.max(1.0)).max(0.0);
+        if held != st.rising {
+            // Changement de sens : on repart de l'intensité actuelle, sans saut.
+            let k = st.intensity(a.curve);
+            st.rising = held;
+            st.p = invert(a.curve, k, held);
+            st.bias = k - shaped(a.curve, st.p, held);
+            st.bias_from = st.p;
+        }
+        if held {
+            st.p = (st.p + dt * 1000.0 / a.duration_ms.max(1.0)).min(1.0);
+        } else {
+            st.p = (st.p - dt * 1000.0 / a.return_ms.max(1.0)).max(0.0);
+        }
     }
-    let p = smooth(st.p);
+    let p = st.intensity(a.curve);
 
     // Oscillation aller / retour pour les effets en boucle.
     let total = (a.duration_ms.max(1.0) + a.return_ms.max(1.0)).max(60.0);
@@ -150,11 +259,19 @@ fn animate(l: &Layer, st: &mut AnimState, input: Input, dt: f32, t: f64) -> Laye
     let phase = (t % period) / period;
     let up = (a.duration_ms.max(1.0) / total) as f64;
     let osc = if phase < up {
-        smooth((phase / up) as f32)
+        ease(a.curve, (phase / up) as f32)
     } else {
-        1.0 - smooth(((phase - up) / (1.0 - up)) as f32)
+        1.0 - ease(a.curve, ((phase - up) / (1.0 - up)) as f32)
     };
     let k = if always { osc } else { p };
+
+    // Au repos tant que rien n'évolue tout seul : pas de boucle, montée ou retour
+    // terminés, pas d'effet continu (rotation, clignotement, arc-en-ciel) en cours.
+    let continuous = matches!(a.effect, Effect::Rotate | Effect::Blink | Effect::Rainbow);
+    st.settled = !always
+        && !waiting
+        && (if held { st.p >= 1.0 } else { st.p <= 0.0 })
+        && !(continuous && st.p > 0.0);
 
     match a.effect {
         Effect::None => {}
@@ -163,6 +280,8 @@ fn animate(l: &Layer, st: &mut AnimState, input: Input, dt: f32, t: f64) -> Laye
                 for i in 0..4 {
                     fx.arm_gap[i] = a.arm_gap[i] * k;
                     fx.arm_len[i] = a.arm_length[i] * k;
+                    fx.arm_dx[i] = a.arm_dx[i] * k;
+                    fx.arm_dy[i] = a.arm_dy[i] * k;
                 }
             } else {
                 fx.spread = a.amount * k;
@@ -207,16 +326,24 @@ pub fn extent(layers: &[Layer]) -> f32 {
     let mut r: f32 = 6.0;
     for l in layers.iter().filter(|l| l.visible) {
         let a = &l.anim;
+        // Amplitude maximale de la courbe (le rebond dépasse un peu la cible, dans
+        // les deux sens) appliquée à une valeur animée.
+        let km = a.curve.max_value();
+        let reach = |v: f32| v.max(0.0) * km + (-v).max(0.0) * (km - 1.0);
         let per_arm = a.effect == Effect::Spread && a.per_arm && l.kind == LayerKind::Cross;
         let spread = if a.effect == Effect::Spread && !per_arm {
-            a.amount.max(0.0)
+            reach(a.amount)
         } else {
             0.0
         };
-        // Écart + longueur supplémentaires de la branche qui s'étend le plus.
+        // Écart + longueur + déplacement de la branche qui s'étend le plus.
         let arm_extra = if per_arm {
             (0..4)
-                .map(|i| a.arm_gap[i].max(0.0) + a.arm_length[i].max(0.0))
+                .map(|i| {
+                    reach(a.arm_gap[i])
+                        + reach(a.arm_length[i])
+                        + a.arm_dx[i].hypot(a.arm_dy[i]) * km
+                })
                 .fold(0.0, f32::max)
         } else {
             0.0
@@ -239,12 +366,12 @@ pub fn extent(layers: &[Layer]) -> f32 {
             }
         } + o;
         let scale = if a.effect == Effect::Pulse {
-            1.0 + a.amount.max(0.0) / 100.0
+            1.0 + reach(a.amount) / 100.0
         } else {
             1.0
         };
         let mv = if a.effect == Effect::Move {
-            a.move_x.hypot(a.move_y)
+            a.move_x.hypot(a.move_y) * km
         } else {
             0.0
         };
@@ -262,13 +389,32 @@ pub fn canvas_size(layers: &[Layer]) -> u32 {
 // Images
 // ---------------------------------------------------------------------------
 
+/// Caches du rendu : images décodées et calques déjà dessinés.
 #[derive(Default)]
 pub struct ImageCache {
+    images: Images,
+    layers: Vec<Option<CachedLayer>>,
+}
+
+/// Un calque dessiné seul, réutilisé tant que ni le calque ni son animation ne changent.
+struct CachedLayer {
+    layer: Layer,
+    fx: LayerFx,
+    n: u32,
+    ring_ref: Option<f32>,
+    pm: Pixmap,
+}
+
+/// Au-delà de cette taille de canevas, on ne garde pas les calques en mémoire.
+const MAX_CACHED_CANVAS: u32 = 512;
+
+#[derive(Default)]
+struct Images {
     map: HashMap<u64, Option<Pixmap>>,
 }
 
-impl ImageCache {
-    pub fn get(&mut self, b64: &str) -> Option<&Pixmap> {
+impl Images {
+    fn get(&mut self, b64: &str) -> Option<&Pixmap> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         b64.hash(&mut h);
@@ -349,12 +495,43 @@ pub fn render_sized(
     // du milieu exact (le milieu exact est le coin c - 0.5).
     let c = (n / 2) as f32 + 0.5;
     let ring_ref = ring_reference(layers);
+    let use_cache = n <= MAX_CACHED_CANVAS;
+    cache.layers.resize_with(layers.len(), || None);
     for (i, l) in layers.iter().enumerate() {
         if !l.visible {
             continue;
         }
         let f = fx.and_then(|f| f.get(i)).copied().unwrap_or_default();
-        draw_layer(&mut pm, l, &f, c, ring_ref, cache);
+        if !use_cache {
+            draw_layer(&mut pm, l, &f, c, ring_ref, &mut cache.images);
+            continue;
+        }
+        // Chaque calque est dessiné seul puis superposé : un calque fixe n'est
+        // redessiné que s'il change, même quand un autre calque est animé.
+        let hit = cache.layers[i].as_ref().is_some_and(|e| {
+            e.n == n && e.fx == f && e.ring_ref == ring_ref && e.layer == *l
+        });
+        if !hit {
+            let mut lp = Pixmap::new(n, n).expect("taille de canevas valide");
+            draw_layer(&mut lp, l, &f, c, ring_ref, &mut cache.images);
+            cache.layers[i] = Some(CachedLayer {
+                layer: l.clone(),
+                fx: f,
+                n,
+                ring_ref,
+                pm: lp,
+            });
+        }
+        if let Some(e) = &cache.layers[i] {
+            pm.draw_pixmap(
+                0,
+                0,
+                e.pm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
     }
     pm
 }
@@ -452,11 +629,12 @@ fn layer_prims(l: &Layer, f: &LayerFx) -> Vec<Prim> {
                 if len <= 0.0 {
                     continue;
                 }
+                let (dx, dy) = (f.arm_dx[i], f.arm_dy[i]);
                 v.push(match i {
-                    0 => Prim::Rect(-h, -gap - len, t, len),
-                    1 => Prim::Rect(gap, -h, len, t),
-                    2 => Prim::Rect(-h, gap, t, len),
-                    _ => Prim::Rect(-gap - len, -h, len, t),
+                    0 => Prim::Rect(-h + dx, -gap - len + dy, t, len),
+                    1 => Prim::Rect(gap + dx, -h + dy, len, t),
+                    2 => Prim::Rect(-h + dx, gap + dy, t, len),
+                    _ => Prim::Rect(-gap - len + dx, -h + dy, len, t),
                 });
             }
         }
@@ -674,7 +852,7 @@ fn draw_layer(
     f: &LayerFx,
     c: f32,
     ring_ref: Option<f32>,
-    cache: &mut ImageCache,
+    cache: &mut Images,
 ) {
     let alpha = (l.opacity * f.alpha).clamp(0.0, 1.0);
     if alpha <= 0.002 {
@@ -998,6 +1176,147 @@ mod tests {
             "\n{}",
             ascii(&[Layer::new(LayerKind::Cross)])
         );
+    }
+
+    fn spread_layer(curve: Curve, delay: f32) -> Layer {
+        let mut l = Layer::new(LayerKind::Cross);
+        l.anim = Animation {
+            effect: Effect::Spread,
+            trigger: Trigger::LeftHeld,
+            amount: 10.0,
+            duration_ms: 200.0,
+            return_ms: 300.0,
+            curve,
+            delay_ms: delay,
+            ..Default::default()
+        };
+        l
+    }
+
+    /// Simule des images de 5 ms ; `pressed(ms)` dit si le clic gauche est enfoncé.
+    fn simulate(l: &Layer, ms: u32, pressed: impl Fn(u32) -> bool) -> Vec<f32> {
+        let mut a = Animator::default();
+        let layers = [l.clone()];
+        (0..ms / 5)
+            .map(|i| {
+                let input = Input {
+                    left: pressed(i * 5),
+                    right: false,
+                };
+                a.update(&layers, input, 0.005)[0].spread
+            })
+            .collect()
+    }
+
+    #[test]
+    fn curves_have_no_jump_when_the_click_changes() {
+        for c in Curve::ALL {
+            let l = spread_layer(c, 0.0);
+            // Appui, relâché à mi-course, nouvel appui pendant le retour.
+            let v = simulate(&l, 1200, |t| t < 100 || (150..400).contains(&t));
+            for w in v.windows(2) {
+                assert!((w[1] - w[0]).abs() < 1.5, "{c:?} : saut {} → {}", w[0], w[1]);
+            }
+            let peak = v.iter().cloned().fold(f32::MIN, f32::max);
+            assert!(peak <= 10.0 * c.max_value() + 1e-3, "{c:?} dépasse : {peak}");
+            assert!(v.last().unwrap().abs() < 1e-3, "{c:?} ne revient pas au repos");
+        }
+        // « Coup sec » part plus vite que « Douce ».
+        let snap = simulate(&spread_layer(Curve::Snap, 0.0), 40, |_| true);
+        let smooth = simulate(&spread_layer(Curve::Smooth, 0.0), 40, |_| true);
+        assert!(snap[3] > smooth[3] * 2.0);
+        // Le rebond dépasse la cible avant de s'y poser.
+        let b = simulate(&spread_layer(Curve::Bounce, 0.0), 400, |_| true);
+        assert!(b.iter().any(|&x| x > 10.3) && (b.last().unwrap() - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn delay_ignores_short_clicks() {
+        let l = spread_layer(Curve::Smooth, 120.0);
+        let tap = simulate(&l, 400, |t| t < 80);
+        assert!(tap.iter().all(|&x| x == 0.0), "un clic bref ne doit rien déclencher");
+        let burst = simulate(&l, 400, |t| t < 300);
+        assert!(burst[20] == 0.0 && burst[40] > 0.0);
+    }
+
+    #[test]
+    fn animator_reports_when_it_is_at_rest() {
+        let layers = [spread_layer(Curve::Smooth, 0.0)];
+        let mut a = Animator::default();
+        let held = Input {
+            left: true,
+            right: false,
+        };
+        a.update(&layers, Input::default(), 0.005);
+        assert!(!a.busy(&layers), "au repos sans clic");
+        a.update(&layers, held, 0.005);
+        assert!(a.busy(&layers), "montée en cours");
+        for _ in 0..60 {
+            a.update(&layers, held, 0.005);
+        }
+        assert!(!a.busy(&layers), "effet complet, clic toujours maintenu");
+        a.update(&layers, Input::default(), 0.005);
+        assert!(a.busy(&layers), "retour en cours");
+        for _ in 0..80 {
+            a.update(&layers, Input::default(), 0.005);
+        }
+        assert!(!a.busy(&layers), "revenu au repos");
+
+        let mut lp = layers[0].clone();
+        lp.anim.trigger = Trigger::Always;
+        let lp = [lp];
+        a.update(&lp, Input::default(), 0.005);
+        assert!(a.busy(&lp), "une boucle n'est jamais au repos");
+    }
+
+    #[test]
+    fn cached_layers_render_like_fresh_ones() {
+        // Images successives d'animations : le cache ne doit jamais renvoyer un calque périmé.
+        for preset in crate::presets::all() {
+            let layers = &preset.layers;
+            let mut kept = ImageCache::default();
+            let mut a = Animator::default();
+            for i in 0..40u32 {
+                let input = Input {
+                    left: i % 20 < 12,
+                    right: i % 30 < 5,
+                };
+                let fx = a.update(layers, input, 0.016);
+                let cached = render(layers, Some(&fx), &mut kept);
+                let fresh = render(layers, Some(&fx), &mut ImageCache::default());
+                assert!(cached.data() == fresh.data(), "{} image {i}", preset.name);
+            }
+        }
+    }
+
+    #[test]
+    fn per_arm_displacement_moves_one_arm() {
+        let mut l = Layer::new(LayerKind::Cross);
+        l.outline = false;
+        l.anim = Animation {
+            effect: Effect::Spread,
+            per_arm: true,
+            arm_gap: [0.0; 4],
+            arm_dx: [6.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let held = Input {
+            left: true,
+            right: false,
+        };
+        let layers = [l];
+        let rest = render(&layers, Some(&fx_at(&layers, held, 0.0)), &mut ImageCache::default());
+        let moved = render(&layers, Some(&fx_at(&layers, held, 1.0)), &mut ImageCache::default());
+        assert_eq!(rest.width(), moved.width());
+        let n = moved.width() as usize;
+        let a = |pm: &Pixmap, x: usize, y: usize| pm.data()[(y * n + x) * 4 + 3];
+        let y = n / 2 - 8; // hauteur de la branche du haut
+        assert!(a(&rest, n / 2, y) > 0 && a(&moved, n / 2, y) == 0);
+        assert!(a(&moved, n / 2 + 6, y) > 0, "la branche du haut s'est décalée de 6 px");
+        // Le canevas prévoit la place du déplacement.
+        let mut plain = layers[0].clone();
+        plain.anim.arm_dx = [0.0; 4];
+        assert!(canvas_size(&layers) > canvas_size(&[plain]));
     }
 
     #[test]

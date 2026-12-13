@@ -141,6 +141,40 @@ impl Trigger {
     }
 }
 
+/// Forme de la courbe d'animation (comment l'effet monte puis revient).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Curve {
+    #[default]
+    Smooth,
+    Linear,
+    Snap,
+    Bounce,
+}
+
+impl Curve {
+    pub const ALL: [Curve; 4] = [Curve::Smooth, Curve::Linear, Curve::Snap, Curve::Bounce];
+    pub fn label(self) -> &'static str {
+        match self {
+            Curve::Smooth => "Douce",
+            Curve::Linear => "Linéaire",
+            Curve::Snap => "Coup sec",
+            Curve::Bounce => "Rebond",
+        }
+    }
+    pub fn help(self) -> &'static str {
+        match self {
+            Curve::Smooth => "Démarre et s'arrête en douceur.",
+            Curve::Linear => "Vitesse constante.",
+            Curve::Snap => "Part très vite puis ralentit, comme un coup de recul.",
+            Curve::Bounce => "Dépasse légèrement la cible puis revient, comme un ressort.",
+        }
+    }
+    /// Valeur maximale atteinte par la courbe (le rebond dépasse 1).
+    pub fn max_value(self) -> f32 {
+        if self == Curve::Bounce { 1.1 } else { 1.0 }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Animation {
@@ -160,6 +194,13 @@ pub struct Animation {
     pub arm_gap: [f32; 4],
     /// Longueur ajoutée à chaque branche à pleine intensité : haut, droite, bas, gauche (px).
     pub arm_length: [f32; 4],
+    /// Déplacement horizontal de chaque branche à pleine intensité (px, + = vers la droite).
+    pub arm_dx: [f32; 4],
+    /// Déplacement vertical de chaque branche à pleine intensité (px, + = vers le bas).
+    pub arm_dy: [f32; 4],
+    pub curve: Curve,
+    /// Temps pendant lequel le bouton doit rester enfoncé avant que l'effet démarre (ms).
+    pub delay_ms: f32,
 }
 
 impl Default for Animation {
@@ -175,6 +216,10 @@ impl Default for Animation {
             per_arm: false,
             arm_gap: [6.0; 4],
             arm_length: [0.0; 4],
+            arm_dx: [0.0; 4],
+            arm_dy: [0.0; 4],
+            curve: Curve::Smooth,
+            delay_ms: 0.0,
         }
     }
 }
@@ -317,6 +362,19 @@ impl Default for Profile {
 const SHARE_PREFIX: &str = "MIRE1:";
 
 impl Profile {
+    /// Importe un code de partage Mire (« MIRE1:… ») ou un code de réticule Valorant.
+    pub fn from_any_code(code: &str) -> Result<Profile, String> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err("Colle d'abord un code.".into());
+        }
+        if trimmed.starts_with(SHARE_PREFIX) {
+            return Profile::from_code(trimmed)
+                .ok_or_else(|| "Code Mire invalide ou incomplet.".to_string());
+        }
+        crate::valorant::parse(trimmed)
+    }
+
     /// Code de partage : le profil complet encodé en base64.
     pub fn to_code(&self) -> String {
         let json = serde_json::to_vec(self).unwrap_or_default();
@@ -465,6 +523,10 @@ pub struct Options {
     pub start_minimized: bool,
     pub preview_bg: u8,
     pub preview_zoom: f32,
+    /// N'afficher le réticule que lorsque le jeu est au premier plan.
+    pub game_only: bool,
+    /// Morceaux de titre de fenêtre qui identifient le jeu (sans tenir compte des majuscules).
+    pub game_titles: Vec<String>,
 }
 
 impl Default for Options {
@@ -478,6 +540,8 @@ impl Default for Options {
             start_minimized: false,
             preview_bg: 0,
             preview_zoom: 4.0,
+            game_only: false,
+            game_titles: vec!["VALORANT".into()],
         }
     }
 }
@@ -504,13 +568,57 @@ impl Default for Config {
     }
 }
 
+const CONFIG_FILE: &str = "mire_config.json";
+
 impl Config {
-    pub fn path() -> PathBuf {
-        let dir = std::env::current_exe()
+    /// Fichier de configuration à côté de l'exécutable (mode portable).
+    pub fn portable_path() -> PathBuf {
+        std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
-        dir.join("mire_config.json")
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(CONFIG_FILE)
+    }
+
+    /// Fichier de configuration dans le dossier de l'utilisateur (%APPDATA%\Mire).
+    pub fn user_path() -> Option<PathBuf> {
+        let appdata = std::env::var_os("APPDATA")?;
+        Some(PathBuf::from(appdata).join("Mire").join(CONFIG_FILE))
+    }
+
+    /// Emplacement utilisé : le fichier à côté de l'exécutable s'il existe (mode
+    /// portable), sinon %APPDATA%\Mire, qui reste accessible en écriture même quand
+    /// Mire est installé dans « Program Files ».
+    pub fn path() -> PathBuf {
+        let portable = Self::portable_path();
+        if portable.exists() {
+            return portable;
+        }
+        Self::user_path().unwrap_or(portable)
+    }
+
+    pub fn is_portable() -> bool {
+        Self::portable_path().exists()
+    }
+
+    /// Déplace la configuration entre le dossier de l'exécutable et %APPDATA%\Mire.
+    pub fn set_portable(&self, portable: bool) -> Result<(), String> {
+        if portable == Self::is_portable() {
+            return Ok(());
+        }
+        let user = Self::user_path().ok_or("dossier %APPDATA% introuvable")?;
+        if portable {
+            let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+            std::fs::write(Self::portable_path(), json)
+                .map_err(|e| format!("le dossier de Mire n'est pas modifiable ({e})"))
+        } else {
+            if let Some(dir) = user.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+            std::fs::write(&user, json).map_err(|e| e.to_string())?;
+            std::fs::remove_file(Self::portable_path()).map_err(|e| e.to_string())
+        }
     }
 
     pub fn load() -> Config {
@@ -533,6 +641,9 @@ impl Config {
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = Self::path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, json)?;

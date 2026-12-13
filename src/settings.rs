@@ -10,8 +10,8 @@ use crate::uictl::{self, UiRequest, UiResponse};
 use crate::{icon, win};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, ColorImage, CornerRadius, FontFamily, FontId, Key,
-    Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
-    TextureOptions, Ui, Vec2, pos2, vec2,
+    KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use std::cell::Cell;
 use std::ops::RangeInclusive;
@@ -36,6 +36,13 @@ const LINE: Color32 = Color32::from_rgb(40, 45, 57);
 const TEXT: Color32 = Color32::from_rgb(222, 226, 233);
 const DIM: Color32 = Color32::from_rgb(134, 142, 158);
 const UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+
+/// Écriture du fichier de configuration au plus une fois par intervalle.
+const SAVE_EVERY: Duration = Duration::from_millis(200);
+/// Aperçu en direct envoyé à l'overlay (sans écrire sur le disque) pendant un réglage.
+const PUSH_EVERY: Duration = Duration::from_millis(30);
+/// Nombre d'étapes gardées pour Annuler.
+const UNDO_LIMIT: usize = 100;
 
 fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
@@ -429,7 +436,11 @@ impl HotkeyField {
 
 struct Thumb {
     tex: TextureHandle,
+    /// Taille du canevas (animations comprises).
     size: f32,
+    /// Taille du canevas du réticule au repos : sert à choisir l'agrandissement, pour que
+    /// toutes les vignettes soient à la même échelle quelle que soit l'animation.
+    rest: f32,
 }
 
 pub struct App {
@@ -440,6 +451,9 @@ pub struct App {
     selected: usize,
     animator: Animator,
     last_frame: Instant,
+    /// L'aperçu de l'éditeur bougeait à l'image précédente (sinon il était au repos
+    /// et le temps écoulé depuis ne compte pas).
+    preview_moving: bool,
     images: ImageCache,
     preview: Option<TextureHandle>,
     logo: TextureHandle,
@@ -460,6 +474,22 @@ pub struct App {
     /// Défilement maximal de la zone principale affichée (pour borner `scroll_to`).
     scroll_max: f32,
     open_add_menu: bool,
+    /// Dernière configuration envoyée à l'overlay en aperçu.
+    pushed: Config,
+    last_push: Instant,
+    /// Historique pour Annuler / Rétablir.
+    undo: Vec<Config>,
+    redo: Vec<Config>,
+    hist_base: Config,
+    hist_time: Instant,
+    /// Réticule de la bibliothèque survolé : animé dans sa vignette.
+    hover_preset: Option<usize>,
+    hover_anim: Animator,
+    hover_start: Instant,
+    hover_last: Instant,
+    hover_tex: Option<TextureHandle>,
+    /// Saisie d'un titre de fenêtre pour le mode « jeu seulement ».
+    new_title: String,
 }
 
 /// Capture de la fenêtre demandée par le serveur MCP.
@@ -521,12 +551,13 @@ impl App {
             let ui_flag = ui_flag.clone();
             let ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
-                let path = Config::path();
                 let req = uictl::request_path();
-                let mut last = modified(&path);
+                let mut last = modified(&Config::path());
                 loop {
                     std::thread::sleep(Duration::from_millis(100));
-                    let m = modified(&path);
+                    // Recalculé à chaque tour : le fichier peut changer d'emplacement
+                    // (mode portable activé ou non dans les options).
+                    let m = modified(&Config::path());
                     if m != last {
                         last = m;
                         flag.store(true, Ordering::SeqCst);
@@ -549,12 +580,15 @@ impl App {
 
         Self {
             saved: cfg.clone(),
+            pushed: cfg.clone(),
+            hist_base: cfg.clone(),
             cfg,
             last_save: Instant::now(),
             page: Page::Editor,
             selected: 0,
             animator: Animator::default(),
             last_frame: Instant::now(),
+            preview_moving: false,
             images: ImageCache::default(),
             preview: None,
             logo,
@@ -573,6 +607,16 @@ impl App {
             scroll_to: None,
             scroll_max: f32::MAX,
             open_add_menu: false,
+            last_push: Instant::now(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            hist_time: Instant::now(),
+            hover_preset: None,
+            hover_anim: Animator::default(),
+            hover_start: Instant::now(),
+            hover_last: Instant::now(),
+            hover_tex: None,
+            new_title: String::new(),
         }
     }
 
@@ -605,6 +649,8 @@ impl App {
             // (changement fait par l'overlay ou par le serveur MCP).
             let layers_changed = disk.profile().layers.len() != self.cfg.profile().layers.len();
             self.cfg = disk.clone();
+            self.pushed = disk.clone();
+            self.hist_base = disk.clone();
             self.saved = disk;
             let n = self.cfg.profile().layers.len();
             self.selected = self.selected.min(n.saturating_sub(1));
@@ -620,6 +666,9 @@ impl App {
         self.cfg.options.visible = disk.options.visible;
         self.saved.active = self.cfg.active;
         self.saved.options.visible = self.cfg.options.visible;
+        // Changement venu de l'overlay (raccourci) : pas une étape à annuler.
+        self.hist_base.active = self.cfg.active;
+        self.hist_base.options.visible = self.cfg.options.visible;
     }
 
     // --- Captures demandées par le serveur MCP ------------------------------
@@ -710,22 +759,115 @@ impl App {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
+    /// Pendant un réglage, l'overlay reçoit un aperçu en direct par message (sans
+    /// toucher au disque) ; le fichier n'est réécrit qu'au plus toutes les 200 ms.
     fn autosave(&mut self, ctx: &egui::Context) {
         if self.cfg == self.saved {
             return;
         }
-        if self.last_save.elapsed() >= Duration::from_millis(40) {
+        if self.cfg != self.pushed && self.last_push.elapsed() >= PUSH_EVERY {
+            let mut preview = self.cfg.clone();
+            preview.sanitize();
+            win::send_config_to_host(&preview, false);
+            self.pushed = self.cfg.clone();
+            self.last_push = Instant::now();
+        }
+        if self.last_save.elapsed() >= SAVE_EVERY {
             self.cfg.sanitize();
             match self.cfg.save() {
                 Ok(()) => {
                     self.saved = self.cfg.clone();
+                    self.pushed = self.cfg.clone();
                     win::post_host(win::WM_MIRE_RELOAD, 0);
                 }
                 Err(e) => self.notify(format!("Enregistrement impossible : {e}"), false),
             }
             self.last_save = Instant::now();
         } else {
-            ctx.request_repaint_after(Duration::from_millis(45));
+            let wait = SAVE_EVERY.saturating_sub(self.last_save.elapsed());
+            ctx.request_repaint_after(wait.min(PUSH_EVERY));
+        }
+    }
+
+    // --- Annuler / Rétablir ---------------------------------------------------
+
+    /// Enregistre une étape d'historique quand la configuration a changé. Un glissement
+    /// de curseur compte pour une seule étape (enregistrée au relâchement), et les
+    /// frappes rapprochées dans un champ texte sont regroupées.
+    fn track_history(&mut self, ctx: &egui::Context) {
+        if same_content(&self.cfg, &self.hist_base) {
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let typing = ctx.egui_wants_keyboard_input();
+        let merge = typing && self.hist_time.elapsed() < Duration::from_millis(1000);
+        if !merge {
+            self.undo.push(self.hist_base.clone());
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.hist_base = self.cfg.clone();
+        self.hist_time = Instant::now();
+    }
+
+    fn restore(&mut self, mut c: Config) {
+        // L'affichage de l'aperçu (zoom, fond) ne fait pas partie de l'historique.
+        c.options.preview_bg = self.cfg.options.preview_bg;
+        c.options.preview_zoom = self.cfg.options.preview_zoom;
+        c.sanitize();
+        self.cfg = c;
+        self.hist_base = self.cfg.clone();
+        self.hist_time = Instant::now() - Duration::from_secs(10);
+        let n = self.cfg.profile().layers.len();
+        self.selected = self.selected.min(n.saturating_sub(1));
+        self.animator.reset();
+        self.confirm_delete = false;
+    }
+
+    fn undo(&mut self) {
+        self.track_history_now();
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(self.cfg.clone());
+            self.restore(prev);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(self.cfg.clone());
+            self.restore(next);
+        }
+    }
+
+    /// Valide tout de suite une modification encore en cours (avant d'annuler).
+    fn track_history_now(&mut self) {
+        if !same_content(&self.cfg, &self.hist_base) {
+            self.undo.push(self.hist_base.clone());
+            self.redo.clear();
+            self.hist_base = self.cfg.clone();
+        }
+    }
+
+    fn history_shortcuts(&mut self, ctx: &egui::Context) {
+        // Dans un champ texte, Ctrl+Z reste celui du champ.
+        if self.capture.is_some() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let redo_a = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        let redo_b = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+        let undo = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+        let (r, u) = ctx.input_mut(|i| {
+            let r = i.consume_shortcut(&redo_a) || i.consume_shortcut(&redo_b);
+            (r, !r && i.consume_shortcut(&undo))
+        });
+        if r {
+            self.redo();
+        } else if u {
+            self.undo();
         }
     }
 
@@ -780,15 +922,24 @@ impl App {
     // --- Actions ------------------------------------------------------------
 
     fn import_code(&mut self) {
-        match Profile::from_code(&self.code_input) {
-            Some(p) => {
+        match Profile::from_any_code(&self.code_input) {
+            Ok(p) => {
                 let name = p.name.clone();
+                let valorant = !self.code_input.trim().starts_with("MIRE1:");
                 self.cfg.profiles.push(p);
                 self.set_active(self.cfg.profiles.len() - 1);
+                self.selected = 0;
                 self.code_input.clear();
-                self.notify(format!("Profil « {name} » importé"), true);
+                if valorant {
+                    self.notify(
+                        format!("Profil « {name} » créé depuis le code Valorant (réticule au repos)"),
+                        true,
+                    );
+                } else {
+                    self.notify(format!("Profil « {name} » importé"), true);
+                }
             }
-            None => self.notify("Code invalide : il doit commencer par MIRE1:", false),
+            Err(e) => self.notify(e, false),
         }
     }
 
@@ -820,6 +971,37 @@ impl App {
         }
     }
 
+    /// Fait jouer l'animation du réticule survolé : clics simulés en boucle
+    /// (0,8 s maintenu, 0,8 s relâché).
+    fn animate_hovered(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.hover_preset else { return };
+        let Some(preset) = self.presets.get(i) else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = (now - self.hover_last).as_secs_f32();
+        self.hover_last = now;
+        let t = self.hover_start.elapsed().as_secs_f32() % 1.6;
+        let held = t < 0.8;
+        let input = Input {
+            left: held,
+            right: held,
+        };
+        let fx = self.hover_anim.update(&preset.layers, input, dt);
+        let pm = render::render(&preset.layers, Some(&fx), &mut self.images);
+        let img = ColorImage::from_rgba_premultiplied(
+            [pm.width() as usize, pm.height() as usize],
+            pm.data(),
+        );
+        match &mut self.hover_tex {
+            Some(t) => t.set(img, TextureOptions::NEAREST),
+            None => {
+                self.hover_tex = Some(ctx.load_texture("preset-hover", img, TextureOptions::NEAREST))
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn ensure_thumbs(&mut self, ctx: &egui::Context) {
         if !self.thumbs.is_empty() {
             return;
@@ -831,9 +1013,19 @@ impl App {
                 pm.data(),
             );
             let tex = ctx.load_texture(format!("preset-{i}"), img, TextureOptions::NEAREST);
+            let still: Vec<Layer> = p
+                .layers
+                .iter()
+                .cloned()
+                .map(|mut l| {
+                    l.anim.effect = Effect::None;
+                    l
+                })
+                .collect();
             self.thumbs.push(Thumb {
                 tex,
                 size: pm.width() as f32,
+                rest: render::canvas_size(&still) as f32,
             });
         }
     }
@@ -851,6 +1043,21 @@ impl App {
                     .color(Color32::WHITE),
             );
             ui.label(RichText::new("Réticule overlay").color(DIM));
+            ui.add_space(14.0);
+            if ui
+                .add_enabled(!self.undo.is_empty(), Button::new("Annuler"))
+                .on_hover_text("Annuler la dernière modification (Ctrl+Z)")
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(!self.redo.is_empty(), Button::new("Rétablir"))
+                .on_hover_text("Rétablir (Ctrl+Y)")
+                .clicked()
+            {
+                self.redo();
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.host_ok {
@@ -943,7 +1150,11 @@ impl App {
         }
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(RichText::new("Mire 1.0").size(11.5).color(DIM));
+            ui.label(
+                RichText::new(concat!("Mire ", env!("CARGO_PKG_VERSION")))
+                    .size(11.5)
+                    .color(DIM),
+            );
             if let Some(h) = self.cfg.options.hotkeys.toggle {
                 ui.label(
                     RichText::new(format!("{} : afficher / masquer", h.label()))
@@ -1010,12 +1221,17 @@ impl App {
             layers.push(Layer::new(k));
             self.selected = layers.len() - 1;
         }
-        hint(ui, "Le calque du haut est dessiné par-dessus les autres.");
+        hint(
+            ui,
+            "Le calque du haut est dessiné par-dessus les autres. Glisse une rangée pour la déplacer.",
+        );
         ui.add_space(4.0);
 
         let n = self.cfg.profile().layers.len();
         let mut select = None;
         let mut toggle_vis = None;
+        // Glisser-déposer : (calque déplacé, place visée dans la liste affichée).
+        let mut moved: Option<(usize, usize)> = None;
         let list_h = (ui.available_height() - 46.0).max(80.0);
         egui::ScrollArea::vertical()
             .max_height(list_h)
@@ -1024,13 +1240,40 @@ impl App {
                 if n == 0 {
                     hint(ui, "Aucun calque. Ajoute-en un avec « + Ajouter ».");
                 }
-                for i in (0..n).rev() {
+                // La liste est affichée à l'envers : rangée 0 = calque du dessus.
+                for (row, i) in (0..n).rev().enumerate() {
                     let l = &self.cfg.profile().layers[i];
-                    let (clicked, eye) = layer_row(ui, i, l, self.selected == i);
+                    let (resp, eye) = layer_row(ui, i, l, self.selected == i);
                     if eye {
                         toggle_vis = Some(i);
-                    } else if clicked {
+                    } else if resp.clicked() {
                         select = Some(i);
+                    }
+                    if resp.drag_started() {
+                        resp.dnd_set_drag_payload(i);
+                    }
+                    if resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    // Ligne d'insertion au-dessus ou en dessous de la rangée survolée.
+                    let above = ui
+                        .ctx()
+                        .pointer_hover_pos()
+                        .is_some_and(|p| p.y < resp.rect.center().y);
+                    if resp.dnd_hover_payload::<usize>().is_some() {
+                        let y = if above {
+                            resp.rect.top() - 2.0
+                        } else {
+                            resp.rect.bottom() + 1.5
+                        };
+                        ui.painter().hline(
+                            resp.rect.x_range(),
+                            y,
+                            Stroke::new(2.0, ACCENT),
+                        );
+                    }
+                    if let Some(src) = resp.dnd_release_payload::<usize>() {
+                        moved = Some((*src, if above { row } else { row + 1 }));
                     }
                     ui.add_space(3.0);
                 }
@@ -1041,6 +1284,12 @@ impl App {
         }
         if let Some(i) = select {
             self.selected = i;
+        }
+        if let Some((src, gap)) = moved {
+            if let Some(dst) = reorder(&mut self.cfg.profile_mut().layers, src, gap) {
+                self.selected = dst;
+                self.animator.reset();
+            }
         }
 
         ui.add_space(6.0);
@@ -1149,12 +1398,18 @@ impl App {
             right: sd && over,
         };
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32();
+        let dt = if self.preview_moving {
+            (now - self.last_frame).as_secs_f32().min(0.1)
+        } else {
+            0.0
+        };
         self.last_frame = now;
 
         let layers = &self.cfg.profiles[self.cfg.active].layers;
-        let animated = render::has_animation(layers);
         let fx = self.animator.update(layers, input, dt);
+        // On ne redessine en continu que si quelque chose bouge : un réticule animé au
+        // clic mais au repos ne coûte rien.
+        self.preview_moving = self.animator.busy(layers) || input.left || input.right;
         let pm = render::render(layers, Some(&fx), &mut self.images);
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         let img = ColorImage::from_rgba_premultiplied(
@@ -1208,7 +1463,7 @@ impl App {
             StrokeKind::Inside,
         );
 
-        if animated || input.left || input.right {
+        if self.preview_moving {
             ctx.request_repaint();
         }
 
@@ -1236,7 +1491,7 @@ impl App {
                 title(ui, "Code de partage");
                 ui.add(
                     TextEdit::singleline(&mut self.code_input)
-                        .hint_text("Colle un code MIRE1:… ici")
+                        .hint_text("Code Mire (MIRE1:…) ou code de réticule Valorant (0;P;…)")
                         .desired_width(420.0),
                 );
                 if ui.button("Importer comme nouveau profil").clicked() {
@@ -1247,7 +1502,9 @@ impl App {
         ui.add_space(12.0);
 
         self.ensure_thumbs(ui.ctx());
+        self.animate_hovered(ui.ctx());
         let mut action: Option<(usize, bool)> = None;
+        let mut hovered: Option<usize> = None;
         let sc_out = scroll_area(self.scroll_to.map(|y| y.min(self.scroll_max))).show(ui, |ui| {
                 // Autant de colonnes que possible, cartes élargies pour remplir la ligne.
                 let gap = 12.0;
@@ -1280,16 +1537,41 @@ impl App {
                             if self.presets[i].group != *g {
                                 continue;
                             }
-                            if let Some(new_profile) =
-                                preset_card(ui, &self.presets[i], &self.thumbs[i], card_w)
-                            {
+                            // Vignette animée pour le réticule survolé.
+                            let thumb = &self.thumbs[i];
+                            let tex = match (&self.hover_tex, self.hover_preset) {
+                                (Some(t), Some(h)) if h == i => t,
+                                _ => &thumb.tex,
+                            };
+                            let (act, hov) = preset_card(
+                                ui,
+                                &self.presets[i],
+                                tex,
+                                (thumb.size, thumb.rest),
+                                card_w,
+                            );
+                            if let Some(new_profile) = act {
                                 action = Some((i, new_profile));
+                            }
+                            if hov {
+                                hovered = Some(i);
                             }
                         }
                     });
                 }
             });
         self.scroll_max = (sc_out.content_size.y - sc_out.inner_rect.height()).max(0.0);
+        let forced = self.ui_job.as_ref().and_then(|j| j.req.hover_preset);
+        let hovered = forced
+            .or(hovered)
+            .filter(|&i| i < self.presets.len() && self.presets[i].animated());
+        if hovered != self.hover_preset {
+            self.hover_preset = hovered;
+            self.hover_anim.reset();
+            self.hover_start = Instant::now();
+            self.hover_last = Instant::now();
+            self.hover_tex = None;
+        }
 
         if let Some((i, new_profile)) = action {
             let preset = &self.presets[i];
@@ -1690,6 +1972,9 @@ impl App {
                 });
                 ui.add_space(12.0);
 
+                self.game_only_card(ui);
+                ui.add_space(12.0);
+
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     title(ui, "Raccourcis clavier");
@@ -1764,18 +2049,7 @@ impl App {
                 });
                 ui.add_space(12.0);
 
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    title(ui, "Fichier de configuration");
-                    ui.add_space(4.0);
-                    let path = Config::path();
-                    ui.label(RichText::new(path.display().to_string()).monospace().color(DIM));
-                    if ui.button("Ouvrir le dossier").clicked() {
-                        let _ = std::process::Command::new("explorer")
-                            .arg(format!("/select,{}", path.display()))
-                            .spawn();
-                    }
-                });
+                self.config_file_card(ui);
                 ui.add_space(12.0);
 
                 card().show(ui, |ui| {
@@ -1787,6 +2061,128 @@ impl App {
                 });
             });
         self.scroll_max = (sc_out.content_size.y - sc_out.inner_rect.height()).max(0.0);
+    }
+
+    fn game_only_card(&mut self, ui: &mut Ui) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "Afficher seulement en jeu");
+            hint(
+                ui,
+                "Le réticule disparaît quand tu passes sur le bureau ou une autre fenêtre (Alt+Tab). \
+                 Mire lit seulement le titre de la fenêtre active, rien dans le jeu.",
+            );
+            ui.add_space(4.0);
+            let o = &mut self.cfg.options;
+            ui.checkbox(
+                &mut o.game_only,
+                "N'afficher le réticule que lorsque le jeu est au premier plan",
+            );
+            ui.add_enabled_ui(o.game_only, |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Fenêtres de jeu (morceau du titre) :").color(DIM));
+                let mut remove = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (i, t) in o.game_titles.iter().enumerate() {
+                        if ui
+                            .button(format!("{t}  ✕"))
+                            .on_hover_text("Retirer")
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    }
+                    if o.game_titles.is_empty() {
+                        ui.label(RichText::new("Aucune : le réticule restera masqué.").color(WARN));
+                    }
+                });
+                if let Some(i) = remove {
+                    o.game_titles.remove(i);
+                }
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        TextEdit::singleline(&mut self.new_title)
+                            .hint_text("ex. VALORANT")
+                            .desired_width(220.0),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.button("Ajouter").clicked() || enter {
+                        let t = self.new_title.trim().to_string();
+                        if !t.is_empty() && !o.game_titles.contains(&t) {
+                            o.game_titles.push(t);
+                        }
+                        self.new_title.clear();
+                    }
+                    let mut picked = None;
+                    egui::ComboBox::from_id_salt("open_windows")
+                        .selected_text("Choisir une fenêtre ouverte…")
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for t in win::open_window_titles() {
+                                if ui.selectable_label(false, &t).clicked() {
+                                    picked = Some(t);
+                                }
+                            }
+                        });
+                    if let Some(t) = picked {
+                        if !o.game_titles.contains(&t) {
+                            o.game_titles.push(t);
+                        }
+                    }
+                });
+                hint(
+                    ui,
+                    "Le réticule reste aussi visible au-dessus de cette fenêtre de réglages, pour voir tes changements.",
+                );
+            });
+        });
+    }
+
+    fn config_file_card(&mut self, ui: &mut Ui) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "Fichier de configuration");
+            ui.add_space(4.0);
+            let path = Config::path();
+            let portable = Config::is_portable();
+            ui.label(RichText::new(path.display().to_string()).monospace().color(DIM));
+            hint(
+                ui,
+                if portable {
+                    "Mode portable : la configuration est à côté de mire.exe (pratique sur une clé USB)."
+                } else {
+                    "Dossier de l'utilisateur (%APPDATA%\\Mire) : fonctionne même si Mire est installé dans « Program Files »."
+                },
+            );
+            let mut switch = None;
+            ui.horizontal(|ui| {
+                if ui.button("Ouvrir le dossier").clicked() {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", path.display()))
+                        .spawn();
+                }
+                let label = if portable {
+                    "Ranger dans le dossier de l'utilisateur"
+                } else {
+                    "Passer en mode portable"
+                };
+                if ui.button(label).clicked() {
+                    switch = Some(!portable);
+                }
+            });
+            if let Some(to_portable) = switch {
+                self.cfg.sanitize();
+                match self.cfg.set_portable(to_portable) {
+                    Ok(()) => {
+                        self.saved = self.cfg.clone();
+                        self.pushed = self.cfg.clone();
+                        win::post_host(win::WM_MIRE_RELOAD, 0);
+                        self.notify("Configuration déplacée", true);
+                    }
+                    Err(e) => self.notify(format!("Déplacement impossible : {e}"), false),
+                }
+            }
+        });
     }
 
     fn toast_ui(&mut self, ctx: &egui::Context) {
@@ -1819,9 +2215,39 @@ impl App {
 // Rangées et cartes
 // ---------------------------------------------------------------------------
 
-/// Dessine une rangée de calque. Renvoie (clic sur la rangée, clic sur l'œil).
-fn layer_row(ui: &mut Ui, i: usize, l: &Layer, selected: bool) -> (bool, bool) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+/// Déplace le calque `src` vers la place `gap` de la liste affichée (à l'envers : place 0 =
+/// tout en haut). Renvoie le nouvel index du calque, ou `None` s'il ne bouge pas.
+fn reorder(layers: &mut Vec<Layer>, src: usize, gap: usize) -> Option<usize> {
+    let n = layers.len();
+    if src >= n || gap > n {
+        return None;
+    }
+    let from_row = n - 1 - src;
+    let to_row = if gap > from_row { gap - 1 } else { gap };
+    if to_row == from_row {
+        return None;
+    }
+    let dst = n - 1 - to_row;
+    let l = layers.remove(src);
+    layers.insert(dst, l);
+    Some(dst)
+}
+
+/// Contenu identique, sans compter l'affichage de l'aperçu (zoom, fond).
+fn same_content(a: &Config, b: &Config) -> bool {
+    if a.profiles != b.profiles || a.active != b.active {
+        return false;
+    }
+    let mut o = b.options.clone();
+    o.preview_bg = a.options.preview_bg;
+    o.preview_zoom = a.options.preview_zoom;
+    a.options == o
+}
+
+/// Dessine une rangée de calque (cliquable et déplaçable). Renvoie (rangée, clic sur l'œil).
+fn layer_row(ui: &mut Ui, i: usize, l: &Layer, selected: bool) -> (egui::Response, bool) {
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click_and_drag());
     let eye_rect =
         Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(26.0, 26.0));
     let eye = ui
@@ -1881,10 +2307,10 @@ fn layer_row(ui: &mut Ui, i: usize, l: &Layer, selected: bool) -> (bool, bool) {
     if l.anim.effect != Effect::None {
         p.circle_filled(pos2(rect.right() - 14.0, rect.center().y), 3.5, ACCENT);
     }
-    (resp.clicked(), eye.clicked())
+    let eye = eye.clicked();
+    (resp, eye)
 }
 
-/// Carte d'un preset. Renvoie Some(false) pour « Appliquer », Some(true) pour « + Profil ».
 /// Raccourcit un texte avec « … » pour qu'il tienne dans `max_w` points.
 fn fit_text(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
     let width = |t: &str| {
@@ -1908,7 +2334,15 @@ fn fit_text(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
     "…".into()
 }
 
-fn preset_card(ui: &mut Ui, preset: &Preset, thumb: &Thumb, w: f32) -> Option<bool> {
+/// Carte d'un réticule de la bibliothèque. Renvoie l'action (Some(false) pour
+/// « Appliquer », Some(true) pour « + Profil ») et si la carte est survolée.
+fn preset_card(
+    ui: &mut Ui,
+    preset: &Preset,
+    tex: &TextureHandle,
+    (px, rest): (f32, f32),
+    w: f32,
+) -> (Option<bool>, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 210.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(10), BG1);
@@ -1927,20 +2361,21 @@ fn preset_card(ui: &mut Ui, preset: &Preset, thumb: &Thumb, w: f32) -> Option<bo
 
     let ppp = ui.ctx().pixels_per_point();
     let fit = 108.0 * ppp;
-    let px = thumb.size;
-    let zoom = if px * 3.0 <= fit {
+    // Agrandissement choisi sur le réticule au repos ; l'animation peut déborder,
+    // elle est coupée au bord de la vignette.
+    let zoom = if rest * 3.0 <= fit {
         3.0
-    } else if px * 2.0 <= fit {
+    } else if rest * 2.0 <= fit {
         2.0
-    } else if px <= fit {
+    } else if rest <= fit {
         1.0
     } else {
-        fit / px
+        fit / rest
     };
     let sz = Vec2::splat(px * zoom / ppp);
     let min = snap(thumb_rect.center() - sz / 2.0, ppp);
     ui.painter_at(thumb_rect).image(
-        thumb.tex.id(),
+        tex.id(),
         Rect::from_min_size(min, sz),
         UV,
         Color32::WHITE,
@@ -1996,7 +2431,7 @@ fn preset_card(ui: &mut Ui, preset: &Preset, thumb: &Thumb, w: f32) -> Option<bo
     {
         out = Some(true);
     }
-    out
+    (out, resp.hovered() || resp.contains_pointer())
 }
 
 // ---------------------------------------------------------------------------
@@ -2310,38 +2745,46 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
         }
         if a.per_arm {
             egui::Grid::new("arm_anim")
-                .num_columns(3)
-                .min_col_width(80.0)
-                .spacing([10.0, 6.0])
+                .num_columns(5)
+                .min_col_width(46.0)
+                .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("");
-                    ui.label(RichText::new("+ Écart").color(DIM));
-                    ui.label(RichText::new("+ Longueur").color(DIM));
+                    for (head, tip) in [
+                        ("Écart", "Écart ajouté (la branche s'éloigne du centre)"),
+                        ("Long.", "Longueur ajoutée"),
+                        ("→ X", "Déplacement horizontal (négatif = vers la gauche)"),
+                        ("↓ Y", "Déplacement vertical (négatif = vers le haut)"),
+                    ] {
+                        ui.label(RichText::new(head).color(DIM)).on_hover_text(tip);
+                    }
                     ui.end_row();
                     for i in 0..4 {
                         let name = format!("{} {}", ["↑", "→", "↓", "←"][i], ARM_NAMES[i]);
                         let col = if arms_on[i] { TEXT } else { DIM };
                         ui.label(RichText::new(name).color(col));
-                        ui.add(
-                            egui::DragValue::new(&mut a.arm_gap[i])
-                                .range(-40.0..=80.0)
-                                .speed(0.25)
-                                .fixed_decimals(1)
-                                .suffix(" px"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut a.arm_length[i])
-                                .range(-40.0..=80.0)
-                                .speed(0.25)
-                                .fixed_decimals(1)
-                                .suffix(" px"),
-                        );
+                        for v in [
+                            &mut a.arm_gap[i],
+                            &mut a.arm_length[i],
+                            &mut a.arm_dx[i],
+                            &mut a.arm_dy[i],
+                        ] {
+                            ui.add(
+                                egui::DragValue::new(v)
+                                    .range(-80.0..=80.0)
+                                    .speed(0.25)
+                                    .fixed_decimals(1),
+                            );
+                        }
                         ui.end_row();
                     }
                 });
+            let mut model = false;
+            let mut diagonal = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Modèles").color(DIM));
                 if ui.small_button("Uniforme").clicked() {
+                    model = true;
                     a.arm_gap = [6.0; 4];
                     a.arm_length = [0.0; 4];
                 }
@@ -2350,6 +2793,7 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
                     .on_hover_text("Seule la branche du haut monte")
                     .clicked()
                 {
+                    model = true;
                     a.arm_gap = [10.0, 0.0, 0.0, 0.0];
                     a.arm_length = [0.0; 4];
                 }
@@ -2358,6 +2802,7 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
                     .on_hover_text("La barre du haut monte, celle du bas descend")
                     .clicked()
                 {
+                    model = true;
                     a.arm_gap = [10.0, 0.0, 7.0, 0.0];
                     a.arm_length = [0.0; 4];
                 }
@@ -2366,21 +2811,42 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
                     .on_hover_text("Les barres du haut et du bas montent ensemble")
                     .clicked()
                 {
+                    model = true;
                     a.arm_gap = [9.0, 0.0, -9.0, 0.0];
                     a.arm_length = [0.0; 4];
                 }
                 if ui.small_button("Recul vertical").clicked() {
+                    model = true;
                     a.arm_gap = [12.0, 3.0, 0.0, 3.0];
                     a.arm_length = [4.0, 0.0, 0.0, 0.0];
                 }
                 if ui.small_button("Horizontal").clicked() {
+                    model = true;
                     a.arm_gap = [0.0, 8.0, 0.0, 8.0];
                     a.arm_length = [0.0; 4];
                 }
+                if ui
+                    .small_button("Haut en biais")
+                    .on_hover_text("La barre du haut monte en dérivant vers la droite")
+                    .clicked()
+                {
+                    model = true;
+                    a.arm_gap = [9.0, 0.0, 0.0, 0.0];
+                    a.arm_length = [0.0; 4];
+                    diagonal = true;
+                }
             });
+            if model {
+                // Un modèle remplace tout le mouvement des branches.
+                a.arm_dx = [0.0; 4];
+                a.arm_dy = [0.0; 4];
+                if diagonal {
+                    a.arm_dx[0] = 4.0;
+                }
+            }
             hint(
                 ui,
-                "Valeurs atteintes à pleine intensité. Glisse sur une valeur ou double-clique pour la saisir.",
+                "Valeurs en pixels, atteintes à pleine intensité. Glisse sur une valeur ou double-clique pour la saisir.",
             );
             ui.add_space(4.0);
         }
@@ -2424,13 +2890,34 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
             };
             slider(ui, l1, &mut a.duration_ms, 0.0..=3000.0, 10.0, " ms");
             slider(ui, l2, &mut a.return_ms, 0.0..=3000.0, 10.0, " ms");
+            ui.label("Courbe");
+            egui::ComboBox::from_id_salt("curve")
+                .selected_text(a.curve.label())
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    for c in Curve::ALL {
+                        ui.selectable_value(&mut a.curve, c, c.label())
+                            .on_hover_text(c.help());
+                    }
+                });
+            ui.end_row();
+        }
+        if !always {
+            slider(ui, "Délai", &mut a.delay_ms, 0.0..=1000.0, 10.0, " ms");
         }
     });
+    let curve_help = a.curve.help();
     if !always {
         hint(
             ui,
-            "Montée : temps pour atteindre l'effet complet en maintenant le clic. Retour : temps pour revenir une fois relâché.",
+            &format!(
+                "Montée : temps pour atteindre l'effet complet en maintenant le clic. Retour : temps pour revenir une fois relâché. \
+                 Courbe : {} Délai : le clic doit rester enfoncé ce temps avant que l'effet démarre, un tir isolé ne déclenche rien.",
+                curve_help.to_lowercase()
+            ),
         );
+    } else {
+        hint(ui, &format!("Courbe : {}", curve_help.to_lowercase()));
     }
 }
 
@@ -2445,6 +2932,7 @@ impl eframe::App for App {
         self.poll_host(&ctx);
         self.poll_ui_request(&ctx);
         self.handle_capture(&ctx);
+        self.history_shortcuts(&ctx);
 
         egui::Panel::top("top")
             .exact_size(58.0)
@@ -2474,6 +2962,7 @@ impl eframe::App for App {
             });
 
         self.toast_ui(&ctx);
+        self.track_history(&ctx);
         self.autosave(&ctx);
     }
 
@@ -2487,5 +2976,51 @@ impl eframe::App for App {
                 win::post_host(win::WM_MIRE_RELOAD, 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(v: &[Layer]) -> String {
+        v.iter().map(|l| l.name.as_str()).collect()
+    }
+
+    #[test]
+    fn reorder_follows_the_displayed_list() {
+        // Index 0 = calque du bas ; la liste affiche C, B, A de haut en bas.
+        let base: Vec<Layer> = ["A", "B", "C"]
+            .iter()
+            .map(|n| Layer {
+                name: n.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let mut v = base.clone();
+        assert_eq!(reorder(&mut v, 2, 3), Some(0)); // C tout en bas
+        assert_eq!(names(&v), "CAB");
+        let mut v = base.clone();
+        assert_eq!(reorder(&mut v, 0, 0), Some(2)); // A tout en haut
+        assert_eq!(names(&v), "BCA");
+        let mut v = base.clone();
+        assert_eq!(reorder(&mut v, 0, 1), Some(1)); // A entre C et B
+        assert_eq!(names(&v), "BAC");
+        let mut v = base.clone();
+        assert_eq!(reorder(&mut v, 1, 1), None); // déposé sur place
+        assert_eq!(reorder(&mut v, 1, 2), None);
+        assert_eq!(reorder(&mut v, 5, 0), None);
+        assert_eq!(names(&v), "ABC");
+    }
+
+    #[test]
+    fn preview_settings_are_not_undo_steps() {
+        let a = Config::default();
+        let mut b = a.clone();
+        b.options.preview_zoom = 9.0;
+        b.options.preview_bg = 2;
+        assert!(same_content(&a, &b));
+        b.options.game_only = true;
+        assert!(!same_content(&a, &b));
     }
 }

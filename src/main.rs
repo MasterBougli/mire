@@ -15,6 +15,7 @@ mod presets;
 mod render;
 mod settings;
 mod uictl;
+mod valorant;
 mod win;
 
 fn main() {

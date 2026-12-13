@@ -23,6 +23,8 @@ pub struct UiRequest {
     pub expand_all: bool,
     /// Ouvre le menu « + Ajouter » de l'éditeur.
     pub open_add_menu: bool,
+    /// Bibliothèque : fait jouer l'animation de ce réticule comme s'il était survolé.
+    pub hover_preset: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

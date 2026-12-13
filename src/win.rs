@@ -3,6 +3,7 @@
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -16,6 +17,11 @@ pub const WM_MIRE_TRAY: u32 = WM_APP + 1;
 pub const WM_MIRE_RELOAD: u32 = WM_APP + 10;
 pub const WM_MIRE_OPEN_SETTINGS: u32 = WM_APP + 11;
 pub const WM_MIRE_SUSPEND_HOTKEYS: u32 = WM_APP + 12;
+
+/// WM_COPYDATA : configuration complète à enregistrer puis appliquer.
+pub const COPYDATA_SAVE: usize = 0x4D49_5245;
+/// WM_COPYDATA : configuration à appliquer tout de suite, sans l'enregistrer (aperçu en direct).
+pub const COPYDATA_PREVIEW: usize = 0x4D49_5250;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -46,6 +52,87 @@ pub fn post_host(msg: u32, wparam: usize) -> bool {
         return false;
     }
     unsafe { PostMessageW(h, msg, wparam, 0) != 0 }
+}
+
+/// Envoie une configuration à l'overlay (qui l'enregistre si `save`, puis l'applique).
+/// Renvoie `false` si l'overlay ne tourne pas ou l'a refusée.
+///
+/// Passer par l'overlay garantit qu'un seul processus écrit le fichier, dans son propre
+/// contexte : un programme lancé depuis une application empaquetée (comme le serveur
+/// MCP lancé par l'app Claude) voit une copie privée de %APPDATA%, pas le vrai dossier.
+pub fn send_config_to_host(cfg: &crate::config::Config, save: bool) -> bool {
+    let h = find_host();
+    if h.is_null() {
+        return false;
+    }
+    let Ok(json) = serde_json::to_vec(cfg) else {
+        return false;
+    };
+    let cds = COPYDATASTRUCT {
+        dwData: if save { COPYDATA_SAVE } else { COPYDATA_PREVIEW },
+        cbData: json.len() as u32,
+        lpData: json.as_ptr() as *mut core::ffi::c_void,
+    };
+    let mut result: usize = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            h,
+            WM_COPYDATA,
+            0,
+            &cds as *const COPYDATASTRUCT as LPARAM,
+            SMTO_ABORTIFHUNG,
+            2000,
+            &mut result,
+        )
+    };
+    sent != 0 && result == 1
+}
+
+/// Titre d'une fenêtre (lu par Windows, sans rien demander à l'application).
+pub fn window_title(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn foreground_window() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+
+/// Vrai si le titre contient l'un des morceaux donnés (sans tenir compte des majuscules).
+pub fn title_matches(title: &str, patterns: &[String]) -> bool {
+    let t = title.to_lowercase();
+    patterns
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .any(|p| !p.is_empty() && t.contains(&p))
+}
+
+unsafe extern "system" fn titles_cb(hwnd: HWND, data: LPARAM) -> BOOL {
+    let list = unsafe { &mut *(data as *mut Vec<String>) };
+    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+    let owned = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+    if visible && !owned {
+        let t = window_title(hwnd);
+        if !t.trim().is_empty() && !list.contains(&t) {
+            list.push(t);
+        }
+    }
+    1
+}
+
+/// Titres des fenêtres ouvertes, pour choisir le jeu dans les options.
+pub fn open_window_titles() -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    unsafe {
+        EnumWindows(Some(titles_cb), &mut list as *mut Vec<String> as LPARAM);
+    }
+    list.retain(|t| t != SETTINGS_TITLE && t != "Mire" && t != "Mire Overlay");
+    list.sort_by_key(|t| t.to_lowercase());
+    list
 }
 
 pub fn find_settings() -> HWND {

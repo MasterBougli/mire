@@ -3,6 +3,10 @@
 //! L'overlay est une simple fenêtre Windows « layered », toujours au premier plan et
 //! traversée par les clics. Il ne touche à aucun autre processus : pas d'injection,
 //! pas de hook graphique, pas de lecture mémoire.
+//!
+//! Les clics de souris arrivent par Raw Input (l'API standard de Windows, sans hook) :
+//! l'overlay dort tant que rien ne bouge et ne se réveille que pour un clic ou une
+//! animation en cours.
 
 use crate::config::*;
 use crate::render::{self, Animator, ImageCache, Input, LayerFx};
@@ -15,15 +19,29 @@ use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// Intervalle de rafraîchissement quand une animation ou la souris doit être suivie.
+/// Intervalle de rafraîchissement pendant une animation.
 const TICK: Duration = Duration::from_millis(6);
+/// Réveil de fond au repos : réaffirmer le premier plan.
+const IDLE: Duration = Duration::from_millis(1000);
+/// Réveil de fond au repos en mode « jeu seulement » : suivre la fenêtre active.
+const IDLE_GAME_ONLY: Duration = Duration::from_millis(150);
+
+const BUTTON_FLAGS: u16 = (RI_MOUSE_LEFT_BUTTON_DOWN
+    | RI_MOUSE_LEFT_BUTTON_UP
+    | RI_MOUSE_RIGHT_BUTTON_DOWN
+    | RI_MOUSE_RIGHT_BUTTON_UP) as u16;
 
 const HK_TOGGLE: i32 = 1;
 const HK_NEXT: i32 = 2;
@@ -38,6 +56,10 @@ const ID_PROFILE: usize = 100;
 enum Ev {
     Tray(u32),
     Hotkey(i32),
+    /// Boutons de la souris (drapeaux Raw Input).
+    Buttons(u16),
+    /// Configuration reçue par WM_COPYDATA (déjà enregistrée si demandé).
+    Apply(Box<Config>),
     Reload,
     OpenSettings,
     SuspendHotkeys(bool),
@@ -59,6 +81,15 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         WM_MIRE_TRAY => push(Ev::Tray((lp as u32) & 0xFFFF)),
         WM_HOTKEY => push(Ev::Hotkey(wp as i32)),
+        WM_INPUT => {
+            if let Some(flags) = unsafe { raw_buttons(lp) } {
+                if flags & BUTTON_FLAGS != 0 {
+                    push(Ev::Buttons(flags));
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_COPYDATA => return unsafe { receive_config(lp) } as LRESULT,
         WM_MIRE_RELOAD => push(Ev::Reload),
         WM_MIRE_OPEN_SETTINGS => push(Ev::OpenSettings),
         WM_MIRE_SUSPEND_HOTKEYS => push(Ev::SuspendHotkeys(wp != 0)),
@@ -68,6 +99,48 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     0
+}
+
+/// Drapeaux de boutons d'un message WM_INPUT de souris.
+unsafe fn raw_buttons(lp: LPARAM) -> Option<u16> {
+    let mut ri: RAWINPUT = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let n = unsafe {
+        GetRawInputData(
+            lp as HRAWINPUT,
+            RID_INPUT,
+            &mut ri as *mut RAWINPUT as *mut c_void,
+            &mut size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if n == u32::MAX || ri.header.dwType != RIM_TYPEMOUSE {
+        return None;
+    }
+    Some(unsafe { ri.data.mouse.Anonymous.Anonymous.usButtonFlags })
+}
+
+/// Configuration envoyée par les réglages ou le serveur MCP. L'enregistrement se fait
+/// ici, avant de répondre, pour que l'expéditeur relise ensuite un fichier à jour.
+unsafe fn receive_config(lp: LPARAM) -> bool {
+    let cds = unsafe { &*(lp as *const COPYDATASTRUCT) };
+    let save = cds.dwData == COPYDATA_SAVE;
+    if !save && cds.dwData != COPYDATA_PREVIEW {
+        return false;
+    }
+    if cds.lpData.is_null() || cds.cbData == 0 {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+    let Ok(mut cfg) = serde_json::from_slice::<Config>(bytes) else {
+        return false;
+    };
+    cfg.sanitize();
+    if save && cfg.save().is_err() {
+        return false;
+    }
+    push(Ev::Apply(Box::new(cfg)));
+    true
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -182,6 +255,19 @@ struct Overlay {
     ads_toggled: bool,
     prev_right: bool,
     hotkeys_suspended: bool,
+    /// Raw Input actif : les clics arrivent par messages, plus besoin d'interroger la souris.
+    raw_input: bool,
+    /// État des boutons d'après Raw Input.
+    buttons: Input,
+    /// Appuis du clic droit depuis la dernière image (bascule de visée).
+    right_presses: u32,
+    /// GetAsyncKeyState a vu le bouton enfoncé depuis l'appui (filet de sécurité).
+    async_seen: [bool; 2],
+    /// La dernière attente était une mise en veille : rien n'a bougé entre-temps.
+    was_idle: bool,
+    /// Le jeu (ou les réglages de Mire) est au premier plan.
+    game_focus: bool,
+    last_fg_check: Instant,
     last_tick: Instant,
     last_topmost: Instant,
     tray_icon: HICON,
@@ -304,33 +390,116 @@ impl Overlay {
         self.last_topmost = Instant::now();
     }
 
-    /// Faut-il suivre la souris / animer à haute fréquence ?
+    /// Sans Raw Input : faut-il interroger la souris / animer à haute fréquence ?
     fn needs_fast_tick(&self) -> bool {
         let o = &self.cfg.options;
         (o.visible && render::has_animation(&self.cfg.profile().layers))
             || o.ads_mode != AdsMode::Off
     }
 
+    /// Quand se réveiller ensuite : à la prochaine image, ou plus tard si tout est au repos.
+    fn next_wait(&self) -> Option<Duration> {
+        let animating = if self.raw_input {
+            self.shown && self.animator.busy(&self.cfg.profile().layers)
+        } else {
+            self.needs_fast_tick()
+        };
+        if animating {
+            None
+        } else if self.cfg.options.game_only {
+            Some(IDLE_GAME_ONLY)
+        } else {
+            Some(IDLE)
+        }
+    }
+
+    fn on_buttons(&mut self, flags: u16) {
+        let f = flags as u32;
+        if f & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+            self.buttons.left = true;
+            self.async_seen[0] = false;
+        }
+        if f & RI_MOUSE_LEFT_BUTTON_UP != 0 {
+            self.buttons.left = false;
+        }
+        if f & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
+            self.buttons.right = true;
+            self.async_seen[1] = false;
+            self.right_presses += 1;
+        }
+        if f & RI_MOUSE_RIGHT_BUTTON_UP != 0 {
+            self.buttons.right = false;
+        }
+    }
+
+    fn read_input(&mut self) -> Input {
+        if !self.raw_input {
+            return if self.needs_fast_tick() {
+                Input {
+                    left: key_down(VK_LBUTTON),
+                    right: key_down(VK_RBUTTON),
+                }
+            } else {
+                Input::default()
+            };
+        }
+        // Filet de sécurité si Windows a perdu un relâchement (bureau sécurisé, UAC…).
+        // On ne s'y fie que si GetAsyncKeyState a bien vu le bouton enfoncé : il ne
+        // voit rien quand une fenêtre lancée en administrateur est au premier plan.
+        for (i, vk) in [VK_LBUTTON, VK_RBUTTON].into_iter().enumerate() {
+            let held = if i == 0 {
+                &mut self.buttons.left
+            } else {
+                &mut self.buttons.right
+            };
+            if *held {
+                if key_down(vk) {
+                    self.async_seen[i] = true;
+                } else if self.async_seen[i] {
+                    *held = false;
+                    self.async_seen[i] = false;
+                }
+            }
+        }
+        self.buttons
+    }
+
+    /// Mode « jeu seulement » : le jeu (ou les réglages de Mire) est-il au premier plan ?
+    /// Seul le titre de la fenêtre active est lu, rien dans le jeu lui-même.
+    fn game_in_front(&mut self, now: Instant) -> bool {
+        let o = &self.cfg.options;
+        if !o.game_only {
+            return true;
+        }
+        if now.duration_since(self.last_fg_check) >= Duration::from_millis(100) {
+            self.last_fg_check = now;
+            let title = window_title(foreground_window());
+            self.game_focus = title == SETTINGS_TITLE || title_matches(&title, &o.game_titles);
+        }
+        self.game_focus
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32();
+        // Après une mise en veille, rien n'a évolué : pas de saut dans les animations.
+        let dt = if self.was_idle {
+            0.0
+        } else {
+            (now - self.last_tick).as_secs_f32()
+        };
         self.last_tick = now;
 
-        let fast = self.needs_fast_tick();
-        let input = if fast {
-            Input {
-                left: key_down(VK_LBUTTON),
-                right: key_down(VK_RBUTTON),
-            }
+        let input = self.read_input();
+        let presses = if self.raw_input {
+            std::mem::take(&mut self.right_presses)
         } else {
-            Input::default()
+            (input.right && !self.prev_right) as u32
         };
-
         let ads_hidden = match self.cfg.options.ads_mode {
             AdsMode::Off => false,
             AdsMode::Hold => input.right,
             AdsMode::Toggle => {
-                if input.right && !self.prev_right {
+                if presses % 2 == 1 {
                     self.ads_toggled = !self.ads_toggled;
                 }
                 self.ads_toggled
@@ -338,7 +507,7 @@ impl Overlay {
         };
         self.prev_right = input.right;
 
-        let show = self.cfg.options.visible && !ads_hidden;
+        let show = self.cfg.options.visible && !ads_hidden && self.game_in_front(now);
         if show {
             let layers = &self.cfg.profiles[self.cfg.active].layers;
             let fx = self.animator.update(layers, input, dt);
@@ -379,7 +548,12 @@ impl Overlay {
         let autostart_changed =
             new.options.start_with_windows != self.cfg.options.start_with_windows;
         let monitor_changed = new.options.monitor != self.cfg.options.monitor;
+        let game_changed = new.options.game_only != self.cfg.options.game_only
+            || new.options.game_titles != self.cfg.options.game_titles;
         self.cfg = new;
+        if game_changed {
+            self.last_fg_check = Instant::now() - Duration::from_secs(1);
+        }
         if hotkeys_changed {
             self.register_hotkeys();
         }
@@ -502,6 +676,8 @@ impl Overlay {
             Ev::Hotkey(HK_PREV) => self.cycle_profile(-1),
             Ev::Hotkey(HK_OPEN) => open_settings(),
             Ev::Hotkey(_) => {}
+            Ev::Buttons(flags) => self.on_buttons(flags),
+            Ev::Apply(cfg) => self.apply(*cfg),
             Ev::Reload => self.apply(Config::load()),
             Ev::OpenSettings => open_settings(),
             Ev::SuspendHotkeys(s) => {
@@ -613,6 +789,16 @@ pub fn run(open_settings_window: bool) {
             return;
         }
 
+        // Clics de souris par Raw Input, même quand une autre fenêtre (le jeu) est active.
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // pointage générique
+            usUsage: 0x02,     // souris
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: host,
+        };
+        let raw_input =
+            RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0;
+
         sync_autostart(cfg.options.start_with_windows);
         let start_minimized = cfg.options.start_minimized;
         let monitor = monitor_for(&cfg.options.monitor);
@@ -629,6 +815,13 @@ pub fn run(open_settings_window: bool) {
             ads_toggled: false,
             prev_right: false,
             hotkeys_suspended: false,
+            raw_input,
+            buttons: Input::default(),
+            right_presses: 0,
+            async_seen: [false; 2],
+            was_idle: false,
+            game_focus: true,
+            last_fg_check: Instant::now() - Duration::from_secs(1),
             last_tick: Instant::now(),
             last_topmost: Instant::now(),
             tray_icon,
@@ -653,6 +846,13 @@ pub fn run(open_settings_window: bool) {
             timer = CreateWaitableTimerExW(null(), null(), 0, TIMER_ALL_ACCESS);
         }
 
+        // Prochain réveil : image suivante (minuteur) ou fin de la mise en veille.
+        enum Wait {
+            Frame,
+            Until(Instant, bool),
+        }
+        let mut wait = Wait::Until(Instant::now(), false);
+        let mut timer_fired = false;
         let mut msg: MSG = std::mem::zeroed();
         'main: loop {
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -663,23 +863,58 @@ pub fn run(open_settings_window: bool) {
                 DispatchMessageW(&msg);
             }
             let events = EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()));
+            let had_events = !events.is_empty();
             for ev in events {
                 if !app.handle(ev) {
                     break 'main;
                 }
             }
-            app.tick();
 
-            if app.needs_fast_tick() && !timer.is_null() {
-                let due: i64 = -(TICK.as_nanos() as i64 / 100);
-                SetWaitableTimer(timer, &due, 0, None, null(), 0);
-                MsgWaitForMultipleObjects(1, &timer, 0, INFINITE, QS_ALLINPUT);
-            } else {
-                MsgWaitForMultipleObjects(0, null(), 0, 1000, QS_ALLINPUT);
+            // Un mouvement de souris réveille le fil sans rien changer : on ne recalcule
+            // que pour un événement utile ou à l'échéance prévue.
+            let now = Instant::now();
+            let due = match wait {
+                Wait::Frame => timer_fired,
+                Wait::Until(t, _) => now >= t,
+            };
+            if had_events || due {
+                app.was_idle = matches!(wait, Wait::Until(_, true));
+                app.tick();
+                wait = match app.next_wait() {
+                    None if !timer.is_null() => {
+                        let rel: i64 = -(TICK.as_nanos() as i64 / 100);
+                        SetWaitableTimer(timer, &rel, 0, None, null(), 0);
+                        Wait::Frame
+                    }
+                    None => Wait::Until(now + TICK, false),
+                    Some(d) => Wait::Until(now + d, true),
+                };
+            }
+
+            timer_fired = false;
+            match wait {
+                Wait::Frame => {
+                    let r = MsgWaitForMultipleObjects(1, &timer, 0, INFINITE, QS_ALLINPUT);
+                    timer_fired = r == WAIT_OBJECT_0;
+                }
+                Wait::Until(t, _) => {
+                    let left = t.saturating_duration_since(Instant::now());
+                    let ms = (left.as_micros().div_ceil(1000) as u32).max(1);
+                    MsgWaitForMultipleObjects(0, null(), 0, ms, QS_ALLINPUT);
+                }
             }
         }
 
         app.tray(NIM_DELETE);
+        if app.raw_input {
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: null_mut(),
+            };
+            RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
         for id in [HK_TOGGLE, HK_NEXT, HK_PREV, HK_OPEN] {
             UnregisterHotKey(host, id);
         }

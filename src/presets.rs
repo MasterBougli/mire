@@ -70,9 +70,25 @@ trait LayerExt {
     fn anim(self, effect: Effect, trigger: Trigger, amount: f32, dur: f32, ret: f32) -> Layer;
     fn moving(self, trigger: Trigger, dx: f32, dy: f32, dur: f32, ret: f32) -> Layer;
     fn per_arm(self, trigger: Trigger, gap: [f32; 4], len: [f32; 4], dur: f32, ret: f32) -> Layer;
+    fn curve(self, c: Curve) -> Layer;
+    fn delay(self, ms: f32) -> Layer;
+    fn arm_shift(self, dx: [f32; 4], dy: [f32; 4]) -> Layer;
 }
 
 impl LayerExt for Layer {
+    fn curve(mut self, c: Curve) -> Layer {
+        self.anim.curve = c;
+        self
+    }
+    fn delay(mut self, ms: f32) -> Layer {
+        self.anim.delay_ms = ms;
+        self
+    }
+    fn arm_shift(mut self, dx: [f32; 4], dy: [f32; 4]) -> Layer {
+        self.anim.arm_dx = dx;
+        self.anim.arm_dy = dy;
+        self
+    }
     fn named(mut self, n: &str) -> Layer {
         self.name = n.into();
         self
@@ -444,6 +460,50 @@ pub fn all() -> Vec<Preset> {
                 dot(2.0, GREEN)
                     .named("Point de recul")
                     .moving(LeftHeld, 0.0, -8.0, 450.0, 200.0),
+            ],
+        ),
+        // --- Courbes, délai et déplacement libre des branches ---
+        p(
+            "Recul : coup sec",
+            vec![
+                cross(5.0, 2.0, 3.0, GREEN)
+                    .named("Croix (coup sec)")
+                    .per_arm(LeftHeld, [10.0, 0.0, 0.0, 0.0], [0.0; 4], 140.0, 260.0)
+                    .curve(Curve::Snap),
+                dot(2.0, GREEN),
+            ],
+        ),
+        p(
+            "Recul : rafale seulement",
+            vec![
+                cross(5.0, 2.0, 3.0, WHITE)
+                    .named("Croix (après 150 ms de tir)")
+                    .per_arm(LeftHeld, [10.0, 0.0, 6.0, 0.0], [0.0; 4], 350.0, 200.0)
+                    .delay(150.0),
+                dot(2.0, RED),
+            ],
+        ),
+        p(
+            "Recul : dérive",
+            vec![
+                cross(5.0, 2.0, 3.0, CYAN)
+                    .named("Croix (haut monte en biais)")
+                    .per_arm(LeftHeld, [9.0, 0.0, 0.0, 0.0], [0.0; 4], 400.0, 220.0)
+                    .arm_shift([4.0, 0.0, 0.0, 0.0], [0.0; 4]),
+                dot(2.0, CYAN),
+            ],
+        ),
+        p(
+            "Recul : ressort",
+            vec![
+                cross(5.0, 2.0, 4.0, YELLOW)
+                    .named("Croix (rebond)")
+                    .per_arm(LeftHeld, [9.0, 0.0, -9.0, 0.0], [0.0; 4], 380.0, 320.0)
+                    .curve(Curve::Bounce),
+                dot(2.0, YELLOW)
+                    .named("Point de recul")
+                    .moving(LeftHeld, 0.0, -9.0, 380.0, 320.0)
+                    .curve(Curve::Bounce),
             ],
         ),
     ]
