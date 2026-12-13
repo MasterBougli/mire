@@ -9,12 +9,14 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod cs2;
 mod icon;
 mod mcp;
 mod overlay;
 mod presets;
 mod render;
 mod settings;
+mod text;
 mod uictl;
 mod update;
 mod valorant;

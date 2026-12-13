@@ -98,7 +98,7 @@ pub fn parse(code: &str) -> Result<Profile, String> {
     };
     if first.parse::<u32>().is_err() {
         return Err(
-            "Code non reconnu : colle un code Mire (MIRE1:…) ou un code de réticule Valorant (0;P;…)."
+            "Code non reconnu : colle un code Mire (MIRE1:…), Valorant (0;P;…) ou CS2 (CS… ou CSGO-…)."
                 .into(),
         );
     }
@@ -585,7 +585,7 @@ mod tests {
         assert!(parse("0;P;c").is_err());
         assert!(parse("0;P;c;x").is_err());
         assert!(parse("0;P;0b;0;1b;0").is_err());
-        assert!(Profile::from_any_code("MIRE1:abc").is_err());
-        assert!(Profile::from_any_code(" 0;P;c;5 ").is_ok());
+        assert!(Profile::from_any_code_with_notes("MIRE1:abc", 1080).is_err());
+        assert!(Profile::from_any_code_with_notes(" 0;P;c;5 ", 1080).is_ok());
     }
 }

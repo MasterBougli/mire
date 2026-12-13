@@ -128,18 +128,35 @@ pub enum Trigger {
     #[default]
     LeftHeld,
     RightHeld,
+    /// Touche du clavier maintenue (champ `key` de l'animation).
+    KeyHeld,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 3] = [Trigger::Always, Trigger::LeftHeld, Trigger::RightHeld];
+    pub const ALL: [Trigger; 4] = [
+        Trigger::Always,
+        Trigger::LeftHeld,
+        Trigger::RightHeld,
+        Trigger::KeyHeld,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Trigger::Always => "En boucle (permanent)",
             Trigger::LeftHeld => "Clic gauche maintenu (tir)",
             Trigger::RightHeld => "Clic droit maintenu (visée)",
+            Trigger::KeyHeld => "Touche maintenue (clavier)",
         }
     }
 }
+
+/// Touches proposées pour déclencher une animation, avec leur usage habituel en jeu.
+pub const ANIM_KEYS: [(u32, &str); 5] = [
+    (0x11, "Ctrl (s'accroupir)"),
+    (0x20, "Espace (sauter)"),
+    (0x10, "Maj (marcher)"),
+    (0x12, "Alt"),
+    (0x52, "R (recharger)"),
+];
 
 /// Forme de la courbe d'animation (comment l'effet monte puis revient).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -201,6 +218,8 @@ pub struct Animation {
     pub curve: Curve,
     /// Temps pendant lequel le bouton doit rester enfoncé avant que l'effet démarre (ms).
     pub delay_ms: f32,
+    /// Touche du déclencheur « touche maintenue » (code de touche virtuelle Windows).
+    pub key: u32,
 }
 
 impl Default for Animation {
@@ -220,6 +239,7 @@ impl Default for Animation {
             arm_dy: [0.0; 4],
             curve: Curve::Smooth,
             delay_ms: 0.0,
+            key: 0x11,
         }
     }
 }
@@ -366,17 +386,25 @@ impl Default for Profile {
 const SHARE_PREFIX: &str = "MIRE1:";
 
 impl Profile {
-    /// Importe un code de partage Mire (« MIRE1:… ») ou un code de réticule Valorant.
-    pub fn from_any_code(code: &str) -> Result<Profile, String> {
+    /// Code Mire, Valorant ou CS2. `screen_h` : hauteur de l'écran, pour convertir les
+    /// tailles des codes CS2. Renvoie aussi des remarques sur la conversion.
+    pub fn from_any_code_with_notes(
+        code: &str,
+        screen_h: u32,
+    ) -> Result<(Profile, Vec<String>), String> {
         let trimmed = code.trim();
         if trimmed.is_empty() {
             return Err("Colle d'abord un code.".into());
         }
         if trimmed.starts_with(SHARE_PREFIX) {
             return Profile::from_code(trimmed)
+                .map(|p| (p, Vec::new()))
                 .ok_or_else(|| "Code Mire invalide ou incomplet.".to_string());
         }
-        crate::valorant::parse(trimmed)
+        if crate::cs2::is_code(trimmed) {
+            return crate::cs2::import(trimmed, screen_h);
+        }
+        crate::valorant::parse(trimmed).map(|p| (p, Vec::new()))
     }
 
     /// Code de partage : le profil complet encodé en base64.
@@ -486,6 +514,10 @@ pub fn vk_name(vk: u32) -> String {
         0x27 => "→".into(),
         0x28 => "↓".into(),
         0x20 => "Espace".into(),
+        0x10 => "Maj".into(),
+        0x11 => "Ctrl".into(),
+        0x12 => "Alt".into(),
+        0x14 => "Verr. maj".into(),
         0x0D => "Entrée".into(),
         0x09 => "Tab".into(),
         0x2D => "Inser".into(),
@@ -550,6 +582,8 @@ pub struct Options {
     pub weapon_keys: Vec<WeaponKey>,
     /// Demander à GitHub s'il existe une nouvelle version à l'ouverture des réglages.
     pub check_updates: bool,
+    /// Afficher brièvement le nom du profil à l'écran quand il change.
+    pub show_profile_name: bool,
     /// Image de fond de l'aperçu (capture d'écran d'un jeu), fond n° 4.
     pub preview_image: String,
 }
@@ -571,6 +605,7 @@ impl Default for Options {
             weapon_keys_on: false,
             weapon_keys: Vec::new(),
             check_updates: true,
+            show_profile_name: true,
             preview_image: String::new(),
         }
     }
@@ -697,6 +732,19 @@ impl Config {
         }
     }
 
+    /// Nom libre pour un nouveau profil : « Nom », sinon « Nom (2) », « Nom (3) »…
+    /// (les touches d'arme et la visée désignent les profils par leur nom).
+    pub fn unique_profile_name(&self, base: &str) -> String {
+        let base = base.trim();
+        if self.profile_index(base).is_none() {
+            return base.to_string();
+        }
+        (2..)
+            .map(|i| format!("{base} ({i})"))
+            .find(|n| self.profile_index(n).is_none())
+            .unwrap_or_else(|| base.to_string())
+    }
+
     pub fn profile_index(&self, name: &str) -> Option<usize> {
         self.profiles.iter().position(|p| p.name == name)
     }
@@ -766,6 +814,18 @@ mod tests {
         assert!(c.is_game_window("counter-strike 2"));
         assert!(!c.is_game_window("Discord"));
         assert!(!c.is_game_window(""));
+    }
+
+    #[test]
+    fn new_profiles_get_free_names() {
+        let mut c = cfg();
+        assert_eq!(c.unique_profile_name("Nouveau"), "Nouveau");
+        assert_eq!(c.unique_profile_name("CS"), "CS (2)");
+        c.profiles.push(Profile {
+            name: "CS (2)".into(),
+            ..Default::default()
+        });
+        assert_eq!(c.unique_profile_name("CS"), "CS (3)");
     }
 
     #[test]

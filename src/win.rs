@@ -298,6 +298,22 @@ pub fn monitors() -> Vec<Monitor> {
 }
 
 /// Écran choisi dans les options, ou l'écran principal.
+/// Hauteur en pixels réels de l'écran choisi (l'écran principal si `device` est vide),
+/// quel que soit le réglage d'échelle de Windows.
+pub fn screen_height(device: &str) -> u32 {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
+    unsafe {
+        let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let h = monitor_for(device).height();
+        if !old.is_null() {
+            SetThreadDpiAwarenessContext(old);
+        }
+        h.max(240) as u32
+    }
+}
+
 pub fn monitor_for(device: &str) -> Monitor {
     let list = monitors();
     if !device.is_empty() {

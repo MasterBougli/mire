@@ -6,9 +6,9 @@
 //!
 //! Les clics de souris arrivent par Raw Input (l'API standard de Windows, sans hook) :
 //! l'overlay dort tant que rien ne bouge et ne se réveille que pour un clic ou une
-//! animation en cours. Si les touches d'arme sont activées, le clavier passe aussi par
-//! Raw Input, mais seules les touches choisies sont prises en compte, et seulement
-//! quand le jeu est au premier plan.
+//! animation en cours. Si des touches d'arme ou des animations au clavier sont réglées,
+//! le clavier passe aussi par Raw Input, mais seules ces touches-là sont prises en
+//! compte (les touches d'arme seulement quand le jeu est au premier plan).
 
 use crate::config::*;
 use crate::render::{self, Animator, ImageCache, Input, LayerFx};
@@ -39,6 +39,9 @@ const TICK: Duration = Duration::from_millis(6);
 const IDLE: Duration = Duration::from_millis(1000);
 /// Réveil de fond au repos en mode « jeu seulement » : suivre la fenêtre active.
 const IDLE_GAME_ONLY: Duration = Duration::from_millis(150);
+/// Nom du profil à l'écran : affiché, puis effacé en fondu.
+const OSD_HOLD: Duration = Duration::from_millis(1100);
+const OSD_FADE: Duration = Duration::from_millis(400);
 
 const BUTTON_FLAGS: u16 = (RI_MOUSE_LEFT_BUTTON_DOWN
     | RI_MOUSE_LEFT_BUTTON_UP
@@ -63,8 +66,8 @@ enum Ev {
     Hotkey(i32),
     /// Boutons de la souris (drapeaux Raw Input).
     Buttons(u16),
-    /// Appui sur une touche d'arme surveillée (code de touche virtuelle).
-    Key(u32),
+    /// Touche surveillée enfoncée (`true`) ou relâchée (code de touche virtuelle).
+    Key(u32, bool),
     /// Configuration reçue par WM_COPYDATA (déjà enregistrée si demandé).
     Apply(Box<Config>),
     Reload,
@@ -79,8 +82,8 @@ thread_local! {
     static EVENTS: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
 }
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// Touches d'arme surveillées (un bit par code de touche virtuelle) : les autres
-/// touches sont ignorées dès leur arrivée.
+/// Touches surveillées (un bit par code de touche virtuelle) : les autres touches sont
+/// ignorées dès leur arrivée.
 static WATCHED_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn key_watched(vk: u32) -> bool {
@@ -98,7 +101,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_INPUT => {
             match unsafe { raw_event(lp) } {
                 Some(Raw::Mouse(flags)) if flags & BUTTON_FLAGS != 0 => push(Ev::Buttons(flags)),
-                Some(Raw::KeyDown(vk)) if key_watched(vk) => push(Ev::Key(vk)),
+                Some(Raw::Key(vk, down)) if key_watched(vk) => push(Ev::Key(vk, down)),
                 _ => {}
             }
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
@@ -118,8 +121,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 enum Raw {
     /// Drapeaux de boutons de la souris.
     Mouse(u16),
-    /// Touche enfoncée (code de touche virtuelle).
-    KeyDown(u32),
+    /// Touche enfoncée (`true`) ou relâchée (code de touche virtuelle).
+    Key(u32, bool),
 }
 
 /// Contenu utile d'un message WM_INPUT.
@@ -144,7 +147,7 @@ unsafe fn raw_event(lp: LPARAM) -> Option<Raw> {
         })),
         RIM_TYPEKEYBOARD => {
             let kb = unsafe { ri.data.keyboard };
-            (kb.Flags & RI_KEY_BREAK == 0).then_some(Raw::KeyDown(kb.VKey as u32))
+            Some(Raw::Key(kb.VKey as u32, kb.Flags & RI_KEY_BREAK == 0))
         }
         _ => None,
     }
@@ -325,8 +328,16 @@ struct Overlay {
     last_title: String,
     /// Profil dessiné : le profil actif, ou celui de la visée pendant le clic droit.
     shown_profile: usize,
-    /// Touches d'arme actuellement surveillées.
+    /// Touches actuellement surveillées (armes et animations).
     watched: Vec<u32>,
+    /// GetAsyncKeyState a vu ces touches enfoncées depuis l'appui (filet de sécurité).
+    keys_async_seen: [u64; 4],
+    /// Nom du profil à afficher et instant du changement.
+    osd: Option<(String, Instant)>,
+    /// Étiquette dessinée pour ce nom (calculée une fois).
+    osd_label: Option<Pixmap>,
+    /// Opacité de l'étiquette dans la dernière image présentée.
+    osd_drawn: Option<f32>,
     last_tick: Instant,
     last_topmost: Instant,
     tray_icon: HICON,
@@ -482,14 +493,73 @@ impl Overlay {
         };
         if animating {
             None
-        } else if self.cfg.options.game_only || self.auto_profiles() {
-            Some(IDLE_GAME_ONLY)
         } else {
-            Some(IDLE)
+            let idle = if self.cfg.options.game_only || self.auto_profiles() {
+                IDLE_GAME_ONLY
+            } else {
+                IDLE
+            };
+            Some(self.osd_wait().map_or(idle, |o| o.min(idle)))
         }
     }
 
-    /// Touches à surveiller d'après les options (aucune si la fonction est coupée).
+    /// Prochaine étape du nom de profil affiché : fin de l'affichage fixe, puis chaque
+    /// image du fondu.
+    fn osd_wait(&self) -> Option<Duration> {
+        let (_, t0) = self.osd.as_ref()?;
+        let e = t0.elapsed();
+        Some(if e < OSD_HOLD {
+            OSD_HOLD - e
+        } else {
+            Duration::from_millis(16)
+        })
+    }
+
+    /// Opacité actuelle du nom de profil (`None` une fois effacé), arrondie pour ne
+    /// redessiner qu'à chaque palier visible.
+    fn osd_alpha(&mut self, now: Instant) -> Option<f32> {
+        let (_, t0) = self.osd.as_ref()?;
+        let e = now.saturating_duration_since(*t0);
+        if e >= OSD_HOLD + OSD_FADE {
+            self.osd = None;
+            self.osd_label = None;
+            return None;
+        }
+        let a = if e < OSD_HOLD {
+            1.0
+        } else {
+            1.0 - (e - OSD_HOLD).as_secs_f32() / OSD_FADE.as_secs_f32()
+        };
+        Some((a * 24.0).round() / 24.0)
+    }
+
+    /// Affiche brièvement le nom du profil qui vient d'être activé.
+    fn announce_profile(&mut self) {
+        if self.cfg.options.show_profile_name {
+            self.osd = Some((self.cfg.profile().name.clone(), Instant::now()));
+            self.osd_label = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Ajoute le nom du profil sous le réticule.
+    fn with_osd(&mut self, cross: Pixmap, alpha: f32) -> Pixmap {
+        let scale = (self.monitor.height() as f32 / 1080.0).clamp(1.0, 2.5);
+        if self.osd_label.is_none() {
+            let Some((name, _)) = &self.osd else {
+                return cross;
+            };
+            self.osd_label = crate::text::label(name, (15.0 * scale).round());
+        }
+        let Some(label) = &self.osd_label else {
+            return cross;
+        };
+        let below = cross.height() / 2 + (8.0 * scale) as u32;
+        crate::text::with_label(&cross, label, alpha, below).unwrap_or(cross)
+    }
+
+    /// Touches à surveiller : touches d'arme (si la fonction est active) et touches qui
+    /// déclenchent une animation dans un profil. Aucune : le clavier n'est pas écouté.
     fn update_key_watch(&mut self) {
         let o = &self.cfg.options;
         let mut keys: Vec<u32> = if o.weapon_keys_on {
@@ -501,11 +571,32 @@ impl Overlay {
         } else {
             Vec::new()
         };
+        for p in &self.cfg.profiles {
+            keys.extend(render::trigger_keys(&p.layers).filter(|&vk| vk != 0));
+        }
         keys.sort_unstable();
         keys.dedup();
         if keys != self.watched {
             watch_keys(self.host, &keys);
+            // Les touches qui ne sont plus surveillées ne comptent plus comme enfoncées.
+            for vk in 0..256 {
+                if !keys.contains(&vk) {
+                    self.buttons.set_key(vk, false);
+                }
+            }
             self.watched = keys;
+        }
+    }
+
+    fn on_key(&mut self, vk: u32, down: bool) {
+        let was = self.buttons.key(vk);
+        self.buttons.set_key(vk, down);
+        if vk < 256 {
+            self.keys_async_seen[(vk / 64) as usize] &= !(1 << (vk % 64));
+        }
+        // La répétition automatique d'une touche tenue n'est pas un nouvel appui.
+        if down && !was {
+            self.on_weapon_key(vk);
         }
     }
 
@@ -549,10 +640,15 @@ impl Overlay {
     fn read_input(&mut self) -> Input {
         if !self.raw_input {
             return if self.needs_fast_tick() {
-                Input {
+                let mut input = Input {
                     left: key_down(VK_LBUTTON),
                     right: key_down(VK_RBUTTON),
+                    ..Default::default()
+                };
+                for &vk in &self.watched {
+                    input.set_key(vk, key_down(vk as u16));
                 }
+                input
             } else {
                 Input::default()
             };
@@ -573,6 +669,19 @@ impl Overlay {
                     *held = false;
                     self.async_seen[i] = false;
                 }
+            }
+        }
+        // Même filet de sécurité pour les touches des animations.
+        for &vk in &self.watched {
+            if vk >= 256 || !self.buttons.key(vk) {
+                continue;
+            }
+            let (word, bit) = ((vk / 64) as usize, 1u64 << (vk % 64));
+            if key_down(vk as u16) {
+                self.keys_async_seen[word] |= bit;
+            } else if self.keys_async_seen[word] & bit != 0 {
+                self.buttons.set_key(vk, false);
+                self.keys_async_seen[word] &= !bit;
             }
         }
         self.buttons
@@ -644,13 +753,18 @@ impl Overlay {
         }
 
         let show = self.cfg.options.visible && !ads_hidden && in_game;
+        let osd = self.osd_alpha(now);
         if show {
             let layers = &self.cfg.profiles[self.shown_profile].layers;
             let fx = self.animator.update(layers, input, dt);
-            if self.dirty || fx != self.last_fx {
-                let pm = render::render(layers, Some(&fx), &mut self.images);
+            if self.dirty || fx != self.last_fx || osd != self.osd_drawn {
+                let mut pm = render::render(layers, Some(&fx), &mut self.images);
+                if let Some(a) = osd.filter(|&a| a > 0.0) {
+                    pm = self.with_osd(pm, a);
+                }
                 self.present(&pm);
                 self.last_fx = fx;
+                self.osd_drawn = osd;
                 self.dirty = false;
             }
             if !self.shown {
@@ -742,6 +856,7 @@ impl Overlay {
             self.cfg.active = i;
             self.animator.reset();
             self.commit();
+            self.announce_profile();
         }
     }
 
@@ -820,7 +935,7 @@ impl Overlay {
             Ev::Hotkey(HK_OPEN) => open_settings(),
             Ev::Hotkey(_) => {}
             Ev::Buttons(flags) => self.on_buttons(flags),
-            Ev::Key(vk) => self.on_weapon_key(vk),
+            Ev::Key(vk, down) => self.on_key(vk, down),
             Ev::Apply(cfg) => self.apply(*cfg),
             Ev::Reload => self.apply(Config::load()),
             Ev::OpenSettings => open_settings(),
@@ -972,6 +1087,10 @@ pub fn run(open_settings_window: bool) {
             last_title: String::new(),
             shown_profile: usize::MAX,
             watched: Vec::new(),
+            keys_async_seen: [0; 4],
+            osd: None,
+            osd_label: None,
+            osd_drawn: None,
             last_tick: Instant::now(),
             last_topmost: Instant::now(),
             tray_icon,

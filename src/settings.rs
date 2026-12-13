@@ -1099,24 +1099,28 @@ impl App {
     // --- Actions ------------------------------------------------------------
 
     fn import_code(&mut self) {
-        match Profile::from_any_code(&self.code_input) {
-            Ok(p) => {
+        let screen_h = win::screen_height(&self.cfg.options.monitor);
+        match Profile::from_any_code_with_notes(&self.code_input, screen_h) {
+            Ok((mut p, notes)) => {
+                p.name = self.cfg.unique_profile_name(&p.name);
                 let name = p.name.clone();
-                let valorant = !self.code_input.trim().starts_with("MIRE1:");
+                let code = self.code_input.trim();
+                let mut msg = if code.starts_with("MIRE1:") {
+                    format!("Profil « {name} » importé.")
+                } else if crate::cs2::is_code(code) {
+                    format!("Profil « {name} » créé depuis le code CS2 (réticule au repos).")
+                } else {
+                    format!("Profil « {name} » créé depuis le code Valorant (réticule au repos).")
+                };
+                for n in notes {
+                    msg.push(' ');
+                    msg.push_str(&n);
+                }
                 self.cfg.profiles.push(p);
                 self.set_active(self.cfg.profiles.len() - 1);
                 self.selected = 0;
                 self.code_input.clear();
-                if valorant {
-                    self.notify(
-                        format!(
-                            "Profil « {name} » créé depuis le code Valorant (réticule au repos)"
-                        ),
-                        true,
-                    );
-                } else {
-                    self.notify(format!("Profil « {name} » importé"), true);
-                }
+                self.notify(msg, true);
             }
             Err(e) => self.notify(e, false),
         }
@@ -1162,11 +1166,7 @@ impl App {
         self.hover_last = now;
         let t = self.hover_start.elapsed().as_secs_f32() % 1.6;
         let held = t < 0.8;
-        let input = Input {
-            left: held,
-            right: held,
-        };
-        let fx = self.hover_anim.update(&preset.layers, input, dt);
+        let fx = self.hover_anim.update(&preset.layers, Input::all(held), dt);
         let pm = render::render(&preset.layers, Some(&fx), &mut self.images);
         let img = ColorImage::from_rgba_premultiplied(
             [pm.width() as usize, pm.height() as usize],
@@ -1631,10 +1631,17 @@ impl App {
         // Clic gauche / droit maintenu sur l'aperçu = déclencheurs des animations.
         let (pd, sd) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down()));
         let over = resp.hovered() || resp.is_pointer_button_down_on();
-        let input = Input {
+        let mut input = Input {
             left: pd && over,
             right: sd && over,
+            ..Default::default()
         };
+        // Touches des animations : prises en compte quand cette fenêtre est active.
+        if ctx.input(|i| i.focused) {
+            for vk in render::trigger_keys(&self.cfg.profiles[self.cfg.active].layers) {
+                input.set_key(vk, win::key_down(vk as u16));
+            }
+        }
         let now = Instant::now();
         let dt = if self.preview_moving {
             (now - self.last_frame).as_secs_f32().min(0.1)
@@ -1647,7 +1654,8 @@ impl App {
         let fx = self.animator.update(layers, input, dt);
         // On ne redessine en continu que si quelque chose bouge : un réticule animé au
         // clic mais au repos ne coûte rien.
-        self.preview_moving = self.animator.busy(layers) || input.left || input.right;
+        self.preview_moving =
+            self.animator.busy(layers) || input.left || input.right || input.keys != [0; 4];
         let pm = render::render(layers, Some(&fx), &mut self.images);
         let (w, h) = (pm.width() as f32, pm.height() as f32);
         let img = ColorImage::from_rgba_premultiplied(
@@ -1721,14 +1729,15 @@ impl App {
         }
 
         ui.add_space(6.0);
-        hint(
-            ui,
-            &format!(
-                "Clic gauche / droit maintenu sur l'aperçu : teste les animations.  ·  {}×{} px",
-                pm.width(),
-                pm.height()
-            ),
-        );
+        let how = if render::trigger_keys(&self.cfg.profiles[self.cfg.active].layers)
+            .next()
+            .is_some()
+        {
+            "Clic sur l'aperçu ou touche choisie : teste les animations."
+        } else {
+            "Clic gauche / droit maintenu sur l'aperçu : teste les animations."
+        };
+        hint(ui, &format!("{how}  ·  {}×{} px", pm.width(), pm.height()));
     }
 
     // --- Bibliothèque ---------------------------------------------------------
@@ -1744,7 +1753,7 @@ impl App {
                 title(ui, "Code de partage");
                 ui.add(
                     TextEdit::singleline(&mut self.code_input)
-                        .hint_text("Code Mire (MIRE1:…) ou code de réticule Valorant (0;P;…)")
+                        .hint_text("Code Mire (MIRE1:…), Valorant (0;P;…) ou CS2 (CS…)")
                         .desired_width(420.0),
                 );
                 if ui.button("Importer comme nouveau profil").clicked() {
@@ -1829,10 +1838,10 @@ impl App {
         if let Some((i, new_profile)) = action {
             let preset = &self.presets[i];
             let layers = preset.layers.clone();
-            let name = preset.name;
+            let name = self.cfg.unique_profile_name(preset.name);
             if new_profile {
                 self.cfg.profiles.push(Profile {
-                    name: name.to_string(),
+                    name: name.clone(),
                     layers,
                     ..Default::default()
                 });
@@ -1843,7 +1852,11 @@ impl App {
                 self.selected = 0;
                 self.animator.reset();
                 let profile = self.cfg.profile().name.clone();
-                self.notify(format!("« {name} » appliqué au profil « {profile} »"), true);
+                let preset_name = self.presets[i].name;
+                self.notify(
+                    format!("« {preset_name} » appliqué au profil « {profile} »"),
+                    true,
+                );
             }
         }
     }
@@ -2107,6 +2120,27 @@ impl App {
                     Err(e) => self.notify(format!("Pas exportable vers Valorant : {e}"), false),
                 }
             }
+            if ui
+                .button("Copier en code CS2")
+                .on_hover_text(
+                    "À coller dans CS2, dans les réglages du réticule (bouton de partage et d'import)",
+                )
+                .clicked()
+            {
+                let screen_h = win::screen_height(&self.cfg.options.monitor);
+                match crate::cs2::export(self.cfg.profile(), screen_h) {
+                    Ok((code, notes)) => {
+                        ui.ctx().copy_text(code);
+                        let mut msg = String::from("Code CS2 copié.");
+                        for n in notes {
+                            msg.push(' ');
+                            msg.push_str(&n);
+                        }
+                        self.notify(msg, true);
+                    }
+                    Err(e) => self.notify(format!("Pas exportable vers CS2 : {e}"), false),
+                }
+            }
             if ui.button("Exporter en PNG…").clicked() {
                 self.export_png();
             }
@@ -2127,7 +2161,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.code_input)
-                    .hint_text("Code Mire (MIRE1:…) ou Valorant (0;P;…)")
+                    .hint_text("Code Mire, Valorant (0;P;…) ou CS2 (CS…)")
                     .desired_width(300.0),
             );
             if ui.button("Importer").clicked() {
@@ -2326,6 +2360,21 @@ impl App {
                 ui.add_space(12.0);
 
                 self.weapon_card(ui);
+                ui.add_space(12.0);
+
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    title(ui, "Nom du profil à l'écran");
+                    ui.checkbox(
+                        &mut self.cfg.options.show_profile_name,
+                        "Afficher le nom du profil sous le réticule quand il change",
+                    );
+                    hint(
+                        ui,
+                        "Raccourci, touche d'arme, jeu associé ou menu de l'icône : le nom s'affiche \
+                         une seconde puis s'efface, pour savoir quel réticule est actif.",
+                    );
+                });
                 ui.add_space(12.0);
 
                 self.game_only_card(ui);
@@ -3224,6 +3273,52 @@ fn transform_props(ui: &mut Ui, l: &mut Layer) {
     );
 }
 
+/// Choix de la touche d'une animation : touches courantes en jeu, ou n'importe quelle
+/// autre touche saisie au clavier.
+fn key_picker(ui: &mut Ui, vk: &mut u32) {
+    let id = egui::Id::unique("anim_key_capture");
+    let capturing = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if capturing {
+        let mut done = false;
+        for ev in ui.ctx().input(|i| i.events.clone()) {
+            if let egui::Event::Key {
+                key, pressed: true, ..
+            } = ev
+            {
+                if key != Key::Escape {
+                    if let Some(v) = key_to_vk(key) {
+                        *vk = v;
+                    }
+                }
+                done = true;
+                break;
+            }
+        }
+        if done {
+            ui.ctx().data_mut(|d| d.insert_temp(id, false));
+        } else {
+            ui.label(RichText::new("Appuie sur une touche… (Échap annule)").color(ACCENT));
+            return;
+        }
+    }
+    let shown = ANIM_KEYS
+        .iter()
+        .find(|(k, _)| k == vk)
+        .map(|(_, n)| n.to_string())
+        .unwrap_or_else(|| vk_name(*vk));
+    egui::ComboBox::from_id_salt("anim_key")
+        .selected_text(shown)
+        .width(200.0)
+        .show_ui(ui, |ui| {
+            for (k, n) in ANIM_KEYS {
+                ui.selectable_value(vk, k, n);
+            }
+            if ui.selectable_label(false, "Autre touche…").clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(id, true));
+            }
+        });
+}
+
 fn anim_props(ui: &mut Ui, l: &mut Layer) {
     let is_cross = l.kind == LayerKind::Cross;
     let arms_on = l.arms;
@@ -3250,15 +3345,27 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
                     }
                 });
             ui.end_row();
+            if a.trigger == Trigger::KeyHeld {
+                ui.label("Touche");
+                key_picker(ui, &mut a.key);
+                ui.end_row();
+            }
         }
     });
     hint(ui, a.effect.help());
+    if a.effect != Effect::None && a.trigger == Trigger::KeyHeld {
+        hint(
+            ui,
+            "L'effet joue tant que la touche est enfoncée. Mire ne regarde que cette touche. \
+             Pour tester dans l'aperçu, maintiens-la pendant que cette fenêtre est active.",
+        );
+    }
     if a.effect == Effect::None {
         return;
     }
     if a.effect.needs_hold() && a.trigger == Trigger::Always {
         ui.label(
-            RichText::new("Choisis un déclencheur au clic pour cet effet.")
+            RichText::new("Choisis un déclencheur maintenu (clic ou touche) pour cet effet.")
                 .size(12.5)
                 .color(WARN),
         );

@@ -74,9 +74,15 @@ trait LayerExt {
     fn delay(self, ms: f32) -> Layer;
     fn arm_shift(self, dx: [f32; 4], dy: [f32; 4]) -> Layer;
     fn at(self, x: f32, y: f32) -> Layer;
+    fn on_key(self, vk: u32) -> Layer;
 }
 
 impl LayerExt for Layer {
+    fn on_key(mut self, vk: u32) -> Layer {
+        self.anim.trigger = Trigger::KeyHeld;
+        self.anim.key = vk;
+        self
+    }
     fn at(mut self, x: f32, y: f32) -> Layer {
         self.offset_x = x;
         self.offset_y = y;
@@ -314,6 +320,25 @@ pub fn all() -> Vec<Preset> {
             vec![
                 cross(6.0, 2.0, 4.0, GREEN).anim(Disappear, RightHeld, 0.0, 60.0, 120.0),
                 dot(2.0, GREEN).smooth(),
+            ],
+        ),
+        // Touches du clavier : effet visuel tant que la touche est maintenue.
+        p(
+            "Saut : s'ouvre (Espace)",
+            vec![
+                cross(5.0, 2.0, 3.0, WHITE)
+                    .anim(Spread, LeftHeld, 10.0, 120.0, 300.0)
+                    .on_key(0x20),
+                dot(2.0, WHITE),
+            ],
+        ),
+        p(
+            "Accroupi : se resserre (Ctrl)",
+            vec![
+                cross(5.0, 2.0, 6.0, CYAN)
+                    .anim(Spread, LeftHeld, -4.0, 150.0, 200.0)
+                    .on_key(0x11),
+                dot(2.0, CYAN),
             ],
         ),
         // --- Recul : le centre ou la barre du haut monte au clic gauche maintenu ---

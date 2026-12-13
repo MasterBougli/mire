@@ -23,7 +23,9 @@
   comme dans un logiciel de dessin, avec contour, couleur, opacité et rotation.
 - **Des animations** : une branche qui monte quand tu tires, un cercle qui s'ouvre, une
   couleur qui change en visant. Chaque branche de la croix peut bouger seule.
-- **Une bibliothèque** de 46 réticules prêts à l'emploi, dont 22 réticules de
+- **Des animations au clavier** : le réticule s'ouvre quand tu sautes (Espace), se
+  resserre quand tu t'accroupis (Ctrl)… avec la touche de ton choix.
+- **Une bibliothèque** de 48 réticules prêts à l'emploi, dont 22 réticules de
   recul. Ce sont des effets visuels pilotés par ta souris : ils ne suivent pas le recul
   réel du jeu.
 - **Un réticule par jeu** : Mire active le bon profil dès que la fenêtre du jeu passe au
@@ -31,8 +33,10 @@
 - **Un autre réticule en visant** : tant que le clic droit est maintenu, Mire affiche un
   second profil, par exemple un réticule plus fin pour la lunette.
 - **Un réticule par arme** : les touches 1, 2, 3… de ton choix changent de profil.
-- **Les codes Valorant** : importe un code de réticule Valorant, ou exporte le tien vers
-  Valorant.
+- **Le nom du profil à l'écran** : quand Mire change de réticule, son nom s'affiche une
+  seconde sous le réticule.
+- **Les codes Valorant et CS2** : importe un code de réticule Valorant ou Counter-Strike 2,
+  ou exporte le tien vers ces jeux.
 - **Les mises à jour** : Mire te prévient quand une nouvelle version sort et s'installe
   en un clic.
 - **Léger** : quand rien ne bouge, l'overlay ne redessine rien et n'utilise pas le
@@ -100,17 +104,35 @@ ne regarde que les touches que tu as choisies, et seulement quand le jeu est au 
 plan : il ne sait donc pas quelle arme tu tiens vraiment (molette, arme ramassée,
 munitions vides).
 
+À chaque changement, le nom du profil s'affiche une seconde sous le réticule. Tu peux
+couper cet affichage dans **Options › Nom du profil à l'écran**.
+
+## Animer le réticule avec une touche
+
+Dans l'**Éditeur**, choisis un effet pour un calque, puis le déclencheur « Touche
+maintenue (clavier) » et la touche : Ctrl pour s'accroupir, Espace pour sauter, Maj pour
+marcher, ou n'importe quelle autre. L'effet joue tant que la touche est enfoncée. Deux
+exemples sont dans la Bibliothèque : « Saut : s'ouvre » et « Accroupi : se resserre ».
+
+Mire ne regarde que les touches utilisées par tes animations et tes touches d'arme.
+
 ## Codes de réticule
 
 - **Code Mire** (`MIRE1:…`) : contient tout le profil, animations et images comprises.
   Bouton **Copier le code** dans la page Profils.
 - **Code Valorant** (`0;P;…`) : colle-le dans la Bibliothèque pour l'importer. Le bouton
   **Copier en code Valorant** fait l'inverse, quand le réticule peut être dessiné par
-  Valorant (des croix et un point d'une seule couleur, sans cercle ni image). Les
-  animations ne passent pas dans Valorant.
+  Valorant (des croix et un point d'une seule couleur, sans cercle ni image).
+- **Code CS2** (`CS…`, ou l'ancien format `CSGO-…`) : colle-le dans la Bibliothèque pour
+  l'importer. Le bouton **Copier en code CS2** fait l'inverse, pour une croix (complète
+  ou en T) et un point d'une seule couleur. Les tailles sont adaptées à la hauteur de
+  ton écran. Dans CS2, colle le code dans les réglages du réticule (bouton de partage
+  et d'import).
 
-Riot ne documente pas le format de ces codes : la table des clés vient des outils de la
-communauté.
+Les animations ne passent ni dans Valorant ni dans CS2 : le code contient le réticule au
+repos. Riot et Valve ne documentent pas ces formats : Mire s'appuie sur le travail de la
+communauté (pour CS2, la bibliothèque libre
+[csgo-sharecode](https://github.com/akiver/csgo-sharecode)).
 
 ## Mises à jour
 
@@ -124,8 +146,9 @@ jour**.
 
 Mire dessine une fenêtre transparente, toujours au premier plan et traversée par les
 clics. Il ne s'injecte dans aucun processus, n'utilise aucun hook, ne lit pas la mémoire
-des jeux et ne modifie aucun fichier de jeu. Les clics de souris et les touches d'arme
-arrivent par Raw Input, l'API standard de Windows.
+des jeux et ne modifie aucun fichier de jeu. Les clics de souris et les touches
+arrivent par Raw Input, l'API standard de Windows : seules les touches que tu as
+choisies sont prises en compte.
 
 > [!WARNING]
 > Les règles de chaque jeu restent les tiennes : vérifie que les overlays de réticule y
@@ -178,12 +201,12 @@ Tests : `cargo test`. Chaque envoi sur GitHub les lance aussi
 
 ### Publier une version
 
-1. Change `version` dans `Cargo.toml` (par exemple `1.3.0`) et commite.
+1. Change `version` dans `Cargo.toml` (par exemple `1.4.0`) et commite.
 2. Crée et pousse le tag correspondant :
 
    ```powershell
-   git tag v1.3.0
-   git push origin v1.3.0
+   git tag v1.4.0
+   git push origin v1.4.0
    ```
 
 Le workflow `.github/workflows/release.yml` compile Mire, lance les tests et publie la

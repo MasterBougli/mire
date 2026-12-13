@@ -49,11 +49,60 @@ impl Default for LayerFx {
     }
 }
 
-/// État des boutons de la souris utilisé par les déclencheurs.
+/// État des boutons de la souris et des touches utilisé par les déclencheurs.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Input {
     pub left: bool,
     pub right: bool,
+    /// Touches du clavier maintenues : un bit par code de touche virtuelle.
+    pub keys: [u64; 4],
+}
+
+impl Input {
+    /// Tous les déclencheurs actifs ou aucun (aperçus de la bibliothèque, images du MCP).
+    pub fn all(held: bool) -> Input {
+        Input {
+            left: held,
+            right: held,
+            keys: [if held { u64::MAX } else { 0 }; 4],
+        }
+    }
+
+    pub fn key(&self, vk: u32) -> bool {
+        vk < 256 && self.keys[(vk / 64) as usize] & (1 << (vk % 64)) != 0
+    }
+
+    pub fn set_key(&mut self, vk: u32, down: bool) {
+        if vk >= 256 {
+            return;
+        }
+        let bit = 1u64 << (vk % 64);
+        if down {
+            self.keys[(vk / 64) as usize] |= bit;
+        } else {
+            self.keys[(vk / 64) as usize] &= !bit;
+        }
+    }
+
+    /// Le déclencheur de cette animation est-il actif ?
+    pub fn triggers(&self, a: &Animation) -> bool {
+        match a.trigger {
+            Trigger::Always => true,
+            Trigger::LeftHeld => self.left,
+            Trigger::RightHeld => self.right,
+            Trigger::KeyHeld => self.key(a.key),
+        }
+    }
+}
+
+/// Touches qui déclenchent une animation de ces calques.
+pub fn trigger_keys(layers: &[Layer]) -> impl Iterator<Item = u32> + '_ {
+    layers
+        .iter()
+        .filter(|l| {
+            l.visible && l.anim.effect != Effect::None && l.anim.trigger == Trigger::KeyHeld
+        })
+        .map(|l| l.anim.key)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -185,11 +234,7 @@ pub fn fx_at(layers: &[Layer], input: Input, progress: f32) -> Vec<LayerFx> {
         .iter()
         .map(|l| {
             let a = &l.anim;
-            let held = match a.trigger {
-                Trigger::Always => true,
-                Trigger::LeftHeld => input.left,
-                Trigger::RightHeld => input.right,
-            };
+            let held = input.triggers(a);
             let total = (a.duration_ms.max(1.0) + a.return_ms.max(1.0)).max(60.0);
             let up = a.duration_ms.max(1.0) / total;
             // Pour une boucle : instant du cycle où l'aller atteint `p`.
@@ -217,11 +262,7 @@ fn animate(l: &Layer, st: &mut AnimState, input: Input, dt: f32, t: f64) -> Laye
         return fx;
     }
     let always = a.trigger == Trigger::Always;
-    let pressed = match a.trigger {
-        Trigger::Always => true,
-        Trigger::LeftHeld => input.left,
-        Trigger::RightHeld => input.right,
-    };
+    let pressed = input.triggers(a);
     // Délai : l'effet ne démarre qu'après `delay_ms` de bouton maintenu (un tir isolé
     // ne déclenche rien).
     if pressed && !always {
@@ -995,6 +1036,51 @@ fn draw_layer(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn key_trigger_only_reacts_to_its_key() {
+        let mut l = Layer::new(LayerKind::Cross);
+        l.anim = Animation {
+            effect: Effect::Spread,
+            trigger: Trigger::KeyHeld,
+            key: 0x20,
+            amount: 8.0,
+            duration_ms: 50.0,
+            ..Animation::default()
+        };
+        let layers = [l];
+        let mut space = Input::default();
+        space.set_key(0x20, true);
+        let mut ctrl = Input::default();
+        ctrl.set_key(0x11, true);
+        assert!(space.key(0x20) && !space.key(0x11));
+        let mut a = Animator::default();
+        for _ in 0..30 {
+            a.update(&layers, ctrl, 0.01);
+        }
+        assert_eq!(a.update(&layers, ctrl, 0.01)[0].spread, 0.0);
+        assert_eq!(
+            a.update(
+                &layers,
+                Input {
+                    left: true,
+                    ..Default::default()
+                },
+                0.01
+            )[0]
+            .spread,
+            0.0
+        );
+        for _ in 0..30 {
+            a.update(&layers, space, 0.01);
+        }
+        assert!((a.update(&layers, space, 0.01)[0].spread - 8.0).abs() < 0.01);
+        assert_eq!(trigger_keys(&layers).collect::<Vec<_>>(), vec![0x20]);
+        space.set_key(0x20, false);
+        assert_eq!(space, Input::default());
+    }
+
     /// Images du README : `MIRE_FRAMES_DIR=… cargo test readme_frames -- --ignored`.
     #[test]
     #[ignore = "génère les images de la page GitHub"]
@@ -1029,6 +1115,7 @@ mod tests {
                 let input = Input {
                     left: *held,
                     right: false,
+                    ..Default::default()
                 };
                 let fx = fx_at(&p.layers, input, *progress);
                 let pm = render(&p.layers, Some(&fx), &mut cache);
@@ -1045,8 +1132,6 @@ mod tests {
         )
         .unwrap();
     }
-
-    use super::*;
 
     /// Dessine les calques en ASCII : '#' = couleur, 'o' = contour, '.' = vide.
     /// Les colonnes/lignes marquées '|' et '-' encadrent le vrai centre de l'écran
@@ -1253,6 +1338,7 @@ mod tests {
                 let input = Input {
                     left: pressed(i * 5),
                     right: false,
+                    ..Default::default()
                 };
                 a.update(&layers, input, 0.005)[0].spread
             })
@@ -1311,6 +1397,7 @@ mod tests {
         let held = Input {
             left: true,
             right: false,
+            ..Default::default()
         };
         a.update(&layers, Input::default(), 0.005);
         assert!(!a.busy(&layers), "au repos sans clic");
@@ -1345,6 +1432,7 @@ mod tests {
                 let input = Input {
                     left: i % 20 < 12,
                     right: i % 30 < 5,
+                    ..Default::default()
                 };
                 let fx = a.update(layers, input, 0.016);
                 let cached = render(layers, Some(&fx), &mut kept);
@@ -1368,6 +1456,7 @@ mod tests {
         let held = Input {
             left: true,
             right: false,
+            ..Default::default()
         };
         let layers = [l];
         let rest = render(

@@ -114,7 +114,8 @@ fn tools() -> Value {
 color [r,g,b], opacity 0-1, thickness, length, gap, arms [haut,droite,bas,gauche] (booléens), \
 size, radius, filled, round, outline, outline_thickness, outline_color, outline_opacity, \
 offset_x, offset_y, rotation (degrés), antialias, anim {effect (None|Spread|Move|Pulse|Rotate|\
-Blink|Rainbow|Appear|Disappear), trigger (Always|LeftHeld|RightHeld), amount, move_x, move_y \
+Blink|Rainbow|Appear|Disappear), trigger (Always|LeftHeld|RightHeld|KeyHeld), key (code de \
+touche virtuelle Windows du déclencheur KeyHeld, ex. 17 Ctrl, 32 Espace, 16 Maj), amount, move_x, move_y \
 (négatif = vers le haut), duration_ms, return_ms, delay_ms (temps de clic maintenu avant que \
 l'effet démarre), curve (Smooth|Linear|Snap|Bounce), per_arm, arm_gap [4], arm_length [4], \
 arm_dx [4], arm_dy [4] (déplacement de chaque branche, négatif = vers la gauche / le haut)}. \
@@ -158,8 +159,9 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
                                 "description": "Calques à dessiner directement (même format que get_profile)." },
                     "frames": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 },
                                 "description": "Avancements de l'animation (défaut : [0, 0.5, 1] si animé, sinon [0])." },
-                    "button": { "type": "string", "enum": ["left", "right"],
-                                "description": "Bouton maintenu pendant l'animation (défaut : left)." },
+                    "button": { "type": "string", "enum": ["left", "right", "key"],
+                                "description": "Déclencheur maintenu pendant l'animation : left (clic gauche, \
+    avec les touches des animations au clavier, par défaut), right (clic droit) ou key (touches seules)." },
                     "zoom": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Agrandissement (défaut 6)." },
                     "background": { "type": "string", "enum": ["dark", "light", "checker"] }
                 }
@@ -246,7 +248,8 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
             "name": "import_code",
             "title": "Importer un code de réticule",
             "description": "Importe un code de partage Mire (MIRE1:…) ou un code de réticule Valorant \
-    (0;P;…). Crée un nouveau profil et l'active, ou remplace les calques du profil actif (replace).",
+    (0;P;…) ou CS2 (CS… ou CSGO-…). Crée un nouveau profil et l'active, ou remplace les \
+    calques du profil actif (replace).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -264,7 +267,8 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
     game_only (n'afficher le réticule que si le jeu est au premier plan), \
     game_titles (morceaux du titre de la fenêtre du jeu), weapon_keys_on, \
     weapon_keys ([{vk: code de touche virtuelle, ex. 49 pour « 1 », profile: nom du profil}]), \
-    check_updates, start_with_windows, start_minimized, monitor. \
+    check_updates, show_profile_name (nom du profil affiché brièvement quand il change), \
+    start_with_windows, start_minimized, monitor. \
     Les jeux qui activent un profil tout seul se règlent par profil (champ « games » du profil).",
             "inputSchema": {
                 "type": "object",
@@ -451,6 +455,7 @@ fn get_state() -> ToolResult {
                 "key": vk_name(k.vk), "vk": k.vk, "profile": k.profile,
             })).collect::<Vec<_>>(),
             "check_updates": cfg.options.check_updates,
+            "show_profile_name": cfg.options.show_profile_name,
             "start_with_windows": cfg.options.start_with_windows,
             "hotkeys": {
                 "toggle": cfg.options.hotkeys.toggle.map(|h| h.label()),
@@ -483,8 +488,14 @@ fn get_profile(args: &Value) -> ToolResult {
         Ok((code, notes)) => format!("Code Valorant : {code}\n({})", notes.join(" ")),
         Err(e) => format!("Pas exportable vers Valorant : {e}"),
     };
+    let screen_h = crate::win::screen_height(&cfg.options.monitor);
+    let cs2 = match crate::cs2::export(&cfg.profiles[p], screen_h) {
+        Ok((code, notes)) if notes.is_empty() => format!("Code CS2 : {code}"),
+        Ok((code, notes)) => format!("Code CS2 : {code}\n({})", notes.join(" ")),
+        Err(e) => format!("Pas exportable vers CS2 : {e}"),
+    };
     Ok(vec![text(format!(
-        "Profil n°{p} :\n{}\n\n{valorant}",
+        "Profil n°{p} :\n{}\n\n{valorant}\n{cs2}",
         pretty(&v)
     ))])
 }
@@ -533,7 +544,7 @@ fn apply_preset(args: &Value) -> ToolResult {
         .unwrap_or(false);
     if new_profile {
         cfg.profiles.push(Profile {
-            name: preset.name.to_string(),
+            name: cfg.unique_profile_name(preset.name),
             layers: preset.layers.clone(),
             ..Default::default()
         });
@@ -721,8 +732,9 @@ fn import_code(args: &Value) -> ToolResult {
         .get("replace")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let profile = Profile::from_any_code(code)?;
     let mut cfg = Config::load();
+    let screen_h = crate::win::screen_height(&cfg.options.monitor);
+    let (profile, notes) = Profile::from_any_code_with_notes(code, screen_h)?;
     let n = profile.layers.len();
     let msg = if replace {
         cfg.profile_mut().layers = profile.layers;
@@ -731,12 +743,19 @@ fn import_code(args: &Value) -> ToolResult {
             cfg.profile().name
         )
     } else {
+        let mut profile = profile;
+        profile.name = cfg.unique_profile_name(&profile.name);
         let name = profile.name.clone();
         cfg.profiles.push(profile);
         cfg.active = cfg.profiles.len() - 1;
         format!("Profil « {name} » créé ({n} calque(s)) et activé.")
     };
     commit(cfg)?;
+    let msg = if notes.is_empty() {
+        msg
+    } else {
+        format!("{msg}\nRemarques : {}", notes.join(" "))
+    };
     Ok(vec![text(msg)])
 }
 
@@ -788,10 +807,22 @@ fn render_tool(args: &Value) -> ToolResult {
         _ if animated => vec![0.0, 0.5, 1.0],
         _ => vec![0.0],
     };
-    let right = args.get("button").and_then(Value::as_str) == Some("right");
-    let input = Input {
-        left: !right,
-        right,
+    let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
+    let keys = Input::all(true).keys;
+    let input = match button {
+        "right" => Input {
+            right: true,
+            ..Default::default()
+        },
+        "key" => Input {
+            keys,
+            ..Default::default()
+        },
+        _ => Input {
+            left: true,
+            keys,
+            ..Default::default()
+        },
     };
     let zoom = args
         .get("zoom")
@@ -815,9 +846,13 @@ Repères rouges : milieu exact de l'écran."
     );
     if frames.len() > 1 {
         info.push_str(&format!(
-            " Images de gauche à droite : avancement {} (clic {} maintenu).",
+            " Images de gauche à droite : avancement {} ({} maintenu).",
             steps.join(", "),
-            if right { "droit" } else { "gauche" }
+            match button {
+                "right" => "clic droit",
+                "key" => "touches des animations",
+                _ => "clic gauche et touches des animations",
+            }
         ));
     }
     Ok(vec![image(&png), text(info)])
