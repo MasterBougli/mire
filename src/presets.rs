@@ -1,0 +1,450 @@
+//! Bibliothèque de réticules prêts à l'emploi.
+
+use crate::config::*;
+
+pub struct Preset {
+    pub name: &'static str,
+    /// Rubrique de la bibliothèque (Statiques, Animés, Recul).
+    pub group: &'static str,
+    pub layers: Vec<Layer>,
+}
+
+impl Preset {
+    pub fn animated(&self) -> bool {
+        self.layers.iter().any(|l| l.anim.effect != Effect::None)
+    }
+}
+
+// --- Petits constructeurs ---------------------------------------------------
+
+fn cross(length: f32, thickness: f32, gap: f32, color: Rgb) -> Layer {
+    Layer {
+        name: "Croix".into(),
+        kind: LayerKind::Cross,
+        length,
+        thickness,
+        gap,
+        color,
+        ..Layer::new(LayerKind::Cross)
+    }
+}
+
+fn dot(size: f32, color: Rgb) -> Layer {
+    Layer {
+        name: "Point".into(),
+        size,
+        color,
+        ..Layer::new(LayerKind::Dot)
+    }
+}
+
+fn circle(radius: f32, thickness: f32, color: Rgb) -> Layer {
+    Layer {
+        name: "Cercle".into(),
+        radius,
+        thickness,
+        color,
+        ..Layer::new(LayerKind::Circle)
+    }
+}
+
+fn square(size: f32, thickness: f32, color: Rgb) -> Layer {
+    Layer {
+        name: "Carré".into(),
+        size,
+        thickness,
+        color,
+        ..Layer::new(LayerKind::Square)
+    }
+}
+
+trait LayerExt {
+    fn named(self, n: &str) -> Layer;
+    fn no_outline(self) -> Layer;
+    fn opacity(self, o: f32) -> Layer;
+    fn rot(self, r: f32) -> Layer;
+    fn round(self) -> Layer;
+    fn smooth(self) -> Layer;
+    fn crisp(self) -> Layer;
+    fn arms(self, a: [bool; 4]) -> Layer;
+    fn anim(self, effect: Effect, trigger: Trigger, amount: f32, dur: f32, ret: f32) -> Layer;
+    fn moving(self, trigger: Trigger, dx: f32, dy: f32, dur: f32, ret: f32) -> Layer;
+    fn per_arm(self, trigger: Trigger, gap: [f32; 4], len: [f32; 4], dur: f32, ret: f32) -> Layer;
+}
+
+impl LayerExt for Layer {
+    fn named(mut self, n: &str) -> Layer {
+        self.name = n.into();
+        self
+    }
+    fn no_outline(mut self) -> Layer {
+        self.outline = false;
+        self
+    }
+    fn opacity(mut self, o: f32) -> Layer {
+        self.opacity = o;
+        self
+    }
+    fn rot(mut self, r: f32) -> Layer {
+        self.rotation = r;
+        self.antialias = true;
+        self
+    }
+    fn round(mut self) -> Layer {
+        self.round = true;
+        self.antialias = true;
+        self
+    }
+    fn smooth(mut self) -> Layer {
+        self.antialias = true;
+        self
+    }
+    fn crisp(mut self) -> Layer {
+        self.antialias = false;
+        self
+    }
+    fn arms(mut self, a: [bool; 4]) -> Layer {
+        self.arms = a;
+        self
+    }
+    fn anim(mut self, effect: Effect, trigger: Trigger, amount: f32, dur: f32, ret: f32) -> Layer {
+        self.anim = Animation {
+            effect,
+            trigger,
+            amount,
+            duration_ms: dur,
+            return_ms: ret,
+            ..Default::default()
+        };
+        self
+    }
+    fn per_arm(
+        mut self,
+        trigger: Trigger,
+        gap: [f32; 4],
+        len: [f32; 4],
+        dur: f32,
+        ret: f32,
+    ) -> Layer {
+        self.anim = Animation {
+            effect: Effect::Spread,
+            trigger,
+            per_arm: true,
+            arm_gap: gap,
+            arm_length: len,
+            duration_ms: dur,
+            return_ms: ret,
+            ..Default::default()
+        };
+        self
+    }
+    fn moving(mut self, trigger: Trigger, dx: f32, dy: f32, dur: f32, ret: f32) -> Layer {
+        self.anim = Animation {
+            effect: Effect::Move,
+            trigger,
+            move_x: dx,
+            move_y: dy,
+            duration_ms: dur,
+            return_ms: ret,
+            ..Default::default()
+        };
+        self
+    }
+}
+
+/// Réticule du profil créé au premier lancement.
+pub fn default_layers() -> Vec<Layer> {
+    vec![cross(5.0, 2.0, 3.0, GREEN), dot(2.0, GREEN)]
+}
+
+pub fn all() -> Vec<Preset> {
+    use Effect::*;
+    use Trigger::*;
+    let group = std::cell::Cell::new("Statiques");
+    let p = |name: &'static str, layers: Vec<Layer>| Preset {
+        name,
+        group: group.get(),
+        layers,
+    };
+    vec![
+        // --- Statiques ---
+        p("Classique", vec![cross(5.0, 2.0, 3.0, WHITE)]),
+        p("Classique + point", default_layers()),
+        p("Point", vec![dot(4.0, GREEN)]),
+        p("Point rond", vec![dot(6.0, PINK).round()]),
+        p("Plus compact", vec![cross(4.0, 2.0, 0.0, CYAN)]),
+        p("Plus fin", vec![cross(6.0, 1.0, 0.0, WHITE)]),
+        p(
+            "Minimaliste",
+            vec![cross(3.0, 1.0, 2.0, GREEN_YELLOW).no_outline()],
+        ),
+        p(
+            "Croix en T",
+            vec![cross(6.0, 2.0, 3.0, YELLOW).arms([false, true, true, true])],
+        ),
+        p("Croix en X", vec![cross(6.0, 2.0, 3.0, RED).rot(45.0)]),
+        p(
+            "Cercle + point",
+            vec![circle(12.0, 1.5, WHITE), dot(2.0, WHITE)],
+        ),
+        p("Anneau", vec![circle(5.0, 1.5, GREEN)]),
+        p(
+            "Carré creux",
+            vec![square(10.0, 1.0, WHITE), dot(2.0, WHITE)],
+        ),
+        p(
+            "Sniper",
+            vec![
+                cross(40.0, 1.0, 14.0, RED).no_outline(),
+                dot(2.0, RED).no_outline(),
+            ],
+        ),
+        p(
+            "Tactique",
+            vec![
+                circle(14.0, 1.0, WHITE).opacity(0.6),
+                cross(8.0, 1.0, 18.0, WHITE),
+                dot(2.0, WHITE),
+            ],
+        ),
+        p(
+            "Double croix",
+            vec![
+                cross(4.0, 2.0, 2.0, GREEN).named("Intérieur"),
+                cross(3.0, 2.0, 10.0, GREEN).opacity(0.5).named("Extérieur"),
+            ],
+        ),
+        // --- Animés ---
+        {
+            group.set("Animés");
+            p(
+                "Écart au tir",
+                vec![
+                    cross(5.0, 2.0, 3.0, WHITE).anim(Spread, LeftHeld, 8.0, 120.0, 250.0),
+                    dot(2.0, WHITE),
+                ],
+            )
+        },
+        p(
+            "Repère fixe",
+            vec![
+                dot(3.0, RED).round().named("Point fixe"),
+                circle(9.0, 1.0, RED)
+                    .named("Anneau au tir")
+                    .anim(Appear, LeftHeld, 0.0, 60.0, 200.0),
+            ],
+        ),
+        p(
+            "Recul simulé",
+            vec![
+                dot(2.0, WHITE).named("Point fixe"),
+                cross(4.0, 2.0, 4.0, CYAN)
+                    .named("Croix mobile")
+                    .moving(LeftHeld, 0.0, -10.0, 400.0, 250.0),
+            ],
+        ),
+        p(
+            "Recul vertical",
+            vec![
+                cross(5.0, 2.0, 3.0, WHITE).per_arm(
+                    LeftHeld,
+                    [12.0, 3.0, 0.0, 3.0],
+                    [4.0, 0.0, 0.0, 0.0],
+                    300.0,
+                    200.0,
+                ),
+                dot(2.0, WHITE),
+            ],
+        ),
+        p(
+            "Pulsation",
+            vec![
+                dot(4.0, CYAN)
+                    .round()
+                    .anim(Pulse, Always, 60.0, 700.0, 700.0),
+            ],
+        ),
+        p(
+            "Respiration",
+            vec![
+                circle(10.0, 1.5, CYAN).anim(Pulse, Always, 20.0, 1200.0, 1200.0),
+                dot(2.0, CYAN),
+            ],
+        ),
+        p(
+            "Rotation",
+            vec![
+                cross(7.0, 2.0, 4.0, PINK)
+                    .rot(45.0)
+                    .anim(Rotate, Always, 120.0, 0.0, 0.0),
+                dot(2.0, PINK),
+            ],
+        ),
+        p(
+            "Arc-en-ciel",
+            vec![
+                cross(6.0, 2.0, 3.0, WHITE).anim(Rainbow, Always, 0.0, 3000.0, 0.0),
+                dot(2.0, WHITE).anim(Rainbow, Always, 0.0, 3000.0, 0.0),
+            ],
+        ),
+        p(
+            "Masqué en visée",
+            vec![
+                cross(6.0, 2.0, 4.0, GREEN).anim(Disappear, RightHeld, 0.0, 60.0, 120.0),
+                dot(2.0, GREEN).smooth(),
+            ],
+        ),
+        // --- Recul : le centre ou la barre du haut monte au clic gauche maintenu ---
+        // Effet purement visuel, piloté par le seul bouton de la souris : il montre
+        // la montée typique d'une rafale, pas le recul réel d'une arme précise.
+        {
+            group.set("Recul");
+            p(
+                "Recul : point qui monte",
+                vec![
+                    cross(5.0, 2.0, 5.0, WHITE)
+                        .arms([false, true, true, true])
+                        .named("Croix fixe (sans haut)"),
+                    dot(2.0, GREEN)
+                        .named("Point de recul")
+                        .moving(LeftHeld, 0.0, -12.0, 450.0, 180.0),
+                ],
+            )
+        },
+        p(
+            "Recul : barre haute",
+            vec![
+                cross(5.0, 2.0, 3.0, GREEN)
+                    .named("Croix (barre haute mobile)")
+                    .per_arm(LeftHeld, [10.0, 0.0, 0.0, 0.0], [0.0; 4], 350.0, 180.0),
+                dot(2.0, GREEN),
+            ],
+        ),
+        p(
+            "Recul : barre étirée",
+            vec![
+                cross(5.0, 2.0, 3.0, CYAN)
+                    .named("Croix (barre haute étirée)")
+                    .per_arm(
+                        LeftHeld,
+                        [6.0, 0.0, 0.0, 0.0],
+                        [6.0, 0.0, 0.0, 0.0],
+                        400.0,
+                        200.0,
+                    ),
+                dot(2.0, CYAN),
+            ],
+        ),
+        p(
+            "Recul : centre et barre",
+            vec![
+                cross(5.0, 2.0, 4.0, WHITE)
+                    .named("Croix (barre haute mobile)")
+                    .per_arm(LeftHeld, [10.0, 0.0, 0.0, 0.0], [0.0; 4], 400.0, 200.0),
+                dot(2.0, RED)
+                    .named("Point de recul")
+                    .moving(LeftHeld, 0.0, -6.0, 400.0, 200.0),
+            ],
+        ),
+        p(
+            "Recul : fantôme",
+            vec![
+                cross(5.0, 2.0, 3.0, WHITE)
+                    .named("Repère fixe")
+                    .opacity(0.35)
+                    .no_outline(),
+                cross(5.0, 2.0, 3.0, GREEN)
+                    .named("Croix de recul")
+                    .moving(LeftHeld, 0.0, -9.0, 450.0, 200.0),
+                dot(2.0, GREEN)
+                    .named("Point de recul")
+                    .moving(LeftHeld, 0.0, -9.0, 450.0, 200.0),
+            ],
+        ),
+        p(
+            "Recul : anneau qui monte",
+            vec![
+                circle(6.0, 1.0, GREEN)
+                    .crisp()
+                    .named("Anneau de recul")
+                    .moving(LeftHeld, 0.0, -8.0, 450.0, 200.0),
+                dot(2.0, WHITE).named("Point fixe"),
+            ],
+        ),
+        // --- Recul avec la barre du bas ---
+        p(
+            "Recul : barres verticales",
+            vec![
+                cross(5.0, 2.0, 3.0, GREEN)
+                    .named("Croix (haut et bas s'écartent)")
+                    .per_arm(LeftHeld, [10.0, 0.0, 7.0, 0.0], [0.0; 4], 350.0, 180.0),
+                dot(2.0, GREEN),
+            ],
+        ),
+        p(
+            "Recul : colonne qui monte",
+            vec![
+                cross(5.0, 2.0, 4.0, WHITE)
+                    .named("Croix (haut et bas montent)")
+                    .per_arm(LeftHeld, [9.0, 0.0, -9.0, 0.0], [0.0; 4], 400.0, 200.0),
+                dot(2.0, RED)
+                    .named("Point de recul")
+                    .moving(LeftHeld, 0.0, -9.0, 400.0, 200.0),
+            ],
+        ),
+        p(
+            "Recul : haut + bas étiré",
+            vec![
+                cross(5.0, 2.0, 3.0, CYAN)
+                    .named("Croix (haut monte, bas s'étire)")
+                    .per_arm(
+                        LeftHeld,
+                        [8.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 6.0, 0.0],
+                        400.0,
+                        200.0,
+                    ),
+                dot(2.0, CYAN),
+            ],
+        ),
+        p(
+            "Recul : vertical étiré",
+            vec![
+                cross(4.0, 2.0, 3.0, PINK)
+                    .named("Croix (haut et bas s'allongent)")
+                    .per_arm(
+                        LeftHeld,
+                        [4.0, 0.0, 4.0, 0.0],
+                        [5.0, 0.0, 5.0, 0.0],
+                        400.0,
+                        200.0,
+                    ),
+                dot(2.0, PINK),
+            ],
+        ),
+        p(
+            "Recul : barre basse",
+            vec![
+                cross(5.0, 2.0, 3.0, YELLOW)
+                    .named("Croix (barre basse mobile)")
+                    .per_arm(LeftHeld, [0.0, 0.0, 9.0, 0.0], [0.0; 4], 350.0, 180.0),
+                dot(2.0, YELLOW),
+            ],
+        ),
+        p(
+            "Recul : ancre basse",
+            vec![
+                cross(7.0, 2.0, 4.0, WHITE)
+                    .arms([false, false, true, false])
+                    .named("Barre basse fixe"),
+                cross(5.0, 2.0, 4.0, GREEN)
+                    .arms([true, true, false, true])
+                    .named("Haut et côtés (recul)")
+                    .moving(LeftHeld, 0.0, -8.0, 450.0, 200.0),
+                dot(2.0, GREEN)
+                    .named("Point de recul")
+                    .moving(LeftHeld, 0.0, -8.0, 450.0, 200.0),
+            ],
+        ),
+    ]
+}

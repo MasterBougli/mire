@@ -1,0 +1,567 @@
+//! Modèle de données : calques, profils, options et persistance JSON.
+
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub type Rgb = [u8; 3];
+
+pub const WHITE: Rgb = [255, 255, 255];
+pub const BLACK: Rgb = [0, 0, 0];
+pub const GREEN: Rgb = [0, 255, 0];
+pub const YELLOW_GREEN: Rgb = [127, 255, 0];
+pub const GREEN_YELLOW: Rgb = [223, 255, 0];
+pub const YELLOW: Rgb = [255, 255, 0];
+pub const CYAN: Rgb = [0, 255, 255];
+pub const PINK: Rgb = [255, 0, 255];
+pub const RED: Rgb = [255, 40, 40];
+
+/// Couleurs proposées en accès rapide dans l'éditeur.
+pub const SWATCHES: [Rgb; 9] = [
+    WHITE,
+    GREEN,
+    YELLOW_GREEN,
+    GREEN_YELLOW,
+    YELLOW,
+    CYAN,
+    PINK,
+    RED,
+    BLACK,
+];
+
+// ---------------------------------------------------------------------------
+// Calques
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LayerKind {
+    #[default]
+    Cross,
+    Dot,
+    Circle,
+    Square,
+    Image,
+}
+
+impl LayerKind {
+    pub const ALL: [LayerKind; 5] = [
+        LayerKind::Cross,
+        LayerKind::Dot,
+        LayerKind::Circle,
+        LayerKind::Square,
+        LayerKind::Image,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            LayerKind::Cross => "Croix",
+            LayerKind::Dot => "Point",
+            LayerKind::Circle => "Cercle",
+            LayerKind::Square => "Carré",
+            LayerKind::Image => "Image",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Effect {
+    #[default]
+    None,
+    Spread,
+    Move,
+    Pulse,
+    Rotate,
+    Blink,
+    Rainbow,
+    Appear,
+    Disappear,
+}
+
+impl Effect {
+    pub const ALL: [Effect; 9] = [
+        Effect::None,
+        Effect::Spread,
+        Effect::Move,
+        Effect::Pulse,
+        Effect::Rotate,
+        Effect::Blink,
+        Effect::Rainbow,
+        Effect::Appear,
+        Effect::Disappear,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Effect::None => "Aucune",
+            Effect::Spread => "Écartement",
+            Effect::Move => "Déplacement",
+            Effect::Pulse => "Pulsation",
+            Effect::Rotate => "Rotation",
+            Effect::Blink => "Clignotement",
+            Effect::Rainbow => "Arc-en-ciel",
+            Effect::Appear => "Apparition",
+            Effect::Disappear => "Disparition",
+        }
+    }
+    pub fn help(self) -> &'static str {
+        match self {
+            Effect::None => "Le calque reste fixe.",
+            Effect::Spread => {
+                "Les branches (ou le rayon) s'écartent puis reviennent, comme l'imprécision au tir."
+            }
+            Effect::Move => "Le calque se décale de X / Y pixels puis revient à sa place.",
+            Effect::Pulse => "Le calque grossit puis revient à sa taille normale.",
+            Effect::Rotate => "Le calque tourne sur lui-même.",
+            Effect::Blink => "Le calque clignote.",
+            Effect::Rainbow => "La couleur du calque fait le tour du cercle chromatique.",
+            Effect::Appear => "Le calque n'est visible que pendant le déclencheur.",
+            Effect::Disappear => "Le calque disparaît pendant le déclencheur.",
+        }
+    }
+    /// Effets qui ont besoin d'un déclencheur « maintenu » pour avoir du sens.
+    pub fn needs_hold(self) -> bool {
+        matches!(self, Effect::Appear | Effect::Disappear)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Trigger {
+    Always,
+    #[default]
+    LeftHeld,
+    RightHeld,
+}
+
+impl Trigger {
+    pub const ALL: [Trigger; 3] = [Trigger::Always, Trigger::LeftHeld, Trigger::RightHeld];
+    pub fn label(self) -> &'static str {
+        match self {
+            Trigger::Always => "En boucle (permanent)",
+            Trigger::LeftHeld => "Clic gauche maintenu (tir)",
+            Trigger::RightHeld => "Clic droit maintenu (visée)",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Animation {
+    pub effect: Effect,
+    pub trigger: Trigger,
+    /// Écartement : pixels. Pulsation : pourcentage. Rotation : degrés / seconde.
+    pub amount: f32,
+    pub move_x: f32,
+    pub move_y: f32,
+    /// Montée (déclencheur maintenu) ou aller (boucle), en ms. Période pour clignotement / arc-en-ciel.
+    pub duration_ms: f32,
+    /// Retour (déclencheur relâché) ou retour de boucle, en ms.
+    pub return_ms: f32,
+    /// Écartement réglé branche par branche (calques « Croix » uniquement).
+    pub per_arm: bool,
+    /// Écart ajouté à chaque branche à pleine intensité : haut, droite, bas, gauche (px).
+    pub arm_gap: [f32; 4],
+    /// Longueur ajoutée à chaque branche à pleine intensité : haut, droite, bas, gauche (px).
+    pub arm_length: [f32; 4],
+}
+
+impl Default for Animation {
+    fn default() -> Self {
+        Self {
+            effect: Effect::None,
+            trigger: Trigger::LeftHeld,
+            amount: 6.0,
+            move_x: 0.0,
+            move_y: 12.0,
+            duration_ms: 150.0,
+            return_ms: 250.0,
+            per_arm: false,
+            arm_gap: [6.0; 4],
+            arm_length: [0.0; 4],
+        }
+    }
+}
+
+/// Noms des branches, dans l'ordre utilisé partout : haut, droite, bas, gauche.
+pub const ARM_NAMES: [&str; 4] = ["Haut", "Droite", "Bas", "Gauche"];
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Layer {
+    pub name: String,
+    pub visible: bool,
+    pub kind: LayerKind,
+    pub color: Rgb,
+    pub opacity: f32,
+    /// Épaisseur des branches (croix) ou du trait (cercle / carré).
+    pub thickness: f32,
+    /// Longueur des branches (croix).
+    pub length: f32,
+    /// Écart entre le centre et le début des branches (croix).
+    pub gap: f32,
+    /// Branches affichées : haut, droite, bas, gauche.
+    pub arms: [bool; 4],
+    /// Taille du point ou côté du carré.
+    pub size: f32,
+    pub radius: f32,
+    pub filled: bool,
+    pub round: bool,
+    /// Échelle de l'image en pourcentage.
+    pub image_scale: f32,
+    /// Image PNG encodée en base64 (intégrée pour que les profils restent portables).
+    pub image_png: String,
+    pub image_w: u32,
+    pub image_h: u32,
+    pub outline: bool,
+    pub outline_thickness: f32,
+    pub outline_color: Rgb,
+    pub outline_opacity: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub rotation: f32,
+    pub antialias: bool,
+    pub anim: Animation,
+}
+
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            visible: true,
+            kind: LayerKind::Cross,
+            color: WHITE,
+            opacity: 1.0,
+            thickness: 2.0,
+            length: 6.0,
+            gap: 4.0,
+            arms: [true; 4],
+            size: 4.0,
+            radius: 10.0,
+            filled: false,
+            round: false,
+            image_scale: 100.0,
+            image_png: String::new(),
+            image_w: 0,
+            image_h: 0,
+            outline: true,
+            outline_thickness: 1.0,
+            outline_color: BLACK,
+            outline_opacity: 0.6,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            rotation: 0.0,
+            antialias: false,
+            anim: Animation::default(),
+        }
+    }
+}
+
+impl Layer {
+    pub fn new(kind: LayerKind) -> Self {
+        let mut l = Layer {
+            kind,
+            name: kind.label().to_string(),
+            ..Default::default()
+        };
+        match kind {
+            LayerKind::Cross => {}
+            LayerKind::Dot => l.size = 4.0,
+            LayerKind::Circle => {
+                l.radius = 10.0;
+                l.thickness = 1.5;
+                l.antialias = true;
+            }
+            LayerKind::Square => {
+                l.size = 14.0;
+                l.thickness = 1.0;
+            }
+            LayerKind::Image => {
+                l.outline = false;
+                l.antialias = true;
+            }
+        }
+        l
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.kind.label().to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profils
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub layers: Vec<Layer>,
+    /// Décalage du réticule par rapport au centre de l'écran (pixels physiques).
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            name: "Défaut".into(),
+            layers: crate::presets::default_layers(),
+            offset_x: 0,
+            offset_y: 0,
+        }
+    }
+}
+
+const SHARE_PREFIX: &str = "MIRE1:";
+
+impl Profile {
+    /// Code de partage : le profil complet encodé en base64.
+    pub fn to_code(&self) -> String {
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        format!(
+            "{SHARE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        )
+    }
+
+    pub fn from_code(code: &str) -> Option<Profile> {
+        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        let body = code.strip_prefix(SHARE_PREFIX)?;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(body)
+            .ok()?;
+        let mut p: Profile = serde_json::from_slice(&bytes).ok()?;
+        if p.name.trim().is_empty() {
+            p.name = "Profil importé".into();
+        }
+        Some(p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AdsMode {
+    #[default]
+    Off,
+    Hold,
+    Toggle,
+}
+
+impl AdsMode {
+    pub const ALL: [AdsMode; 3] = [AdsMode::Off, AdsMode::Hold, AdsMode::Toggle];
+    pub fn label(self) -> &'static str {
+        match self {
+            AdsMode::Off => "Désactivé",
+            AdsMode::Hold => "Masquer tant que le clic droit est maintenu",
+            AdsMode::Toggle => "Masquer / afficher à chaque clic droit",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Hotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub vk: u32,
+}
+
+impl Hotkey {
+    pub const fn ctrl_alt(vk: u32) -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            vk,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Ctrl + ");
+        }
+        if self.alt {
+            s.push_str("Alt + ");
+        }
+        if self.shift {
+            s.push_str("Maj + ");
+        }
+        if self.win {
+            s.push_str("Win + ");
+        }
+        s.push_str(&vk_name(self.vk));
+        s
+    }
+}
+
+pub fn vk_name(vk: u32) -> String {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).unwrap_or('?').to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x60..=0x69 => format!("Pavé {}", vk - 0x60),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0x20 => "Espace".into(),
+        0x0D => "Entrée".into(),
+        0x09 => "Tab".into(),
+        0x2D => "Inser".into(),
+        0x2E => "Suppr".into(),
+        0x24 => "Début".into(),
+        0x23 => "Fin".into(),
+        0x21 => "Page préc.".into(),
+        0x22 => "Page suiv.".into(),
+        0x6A => "Pavé *".into(),
+        0x6B => "Pavé +".into(),
+        0x6D => "Pavé -".into(),
+        0x6E => "Pavé .".into(),
+        0x6F => "Pavé /".into(),
+        0xBB => "+".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        _ => format!("Touche 0x{vk:02X}"),
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Hotkeys {
+    pub toggle: Option<Hotkey>,
+    pub next_profile: Option<Hotkey>,
+    pub prev_profile: Option<Hotkey>,
+    pub open_settings: Option<Hotkey>,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            toggle: Some(Hotkey::ctrl_alt(0x48)),        // Ctrl + Alt + H
+            next_profile: Some(Hotkey::ctrl_alt(0x27)),  // Ctrl + Alt + →
+            prev_profile: Some(Hotkey::ctrl_alt(0x25)),  // Ctrl + Alt + ←
+            open_settings: Some(Hotkey::ctrl_alt(0x4F)), // Ctrl + Alt + O
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Options {
+    pub visible: bool,
+    /// Nom système de l'écran (ex. \\.\DISPLAY1). Vide = écran principal.
+    pub monitor: String,
+    pub ads_mode: AdsMode,
+    pub hotkeys: Hotkeys,
+    pub start_with_windows: bool,
+    pub start_minimized: bool,
+    pub preview_bg: u8,
+    pub preview_zoom: f32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            monitor: String::new(),
+            ads_mode: AdsMode::Off,
+            hotkeys: Hotkeys::default(),
+            start_with_windows: false,
+            start_minimized: false,
+            preview_bg: 0,
+            preview_zoom: 4.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration complète
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Config {
+    pub profiles: Vec<Profile>,
+    pub active: usize,
+    pub options: Options,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            profiles: vec![Profile::default()],
+            active: 0,
+            options: Options::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        dir.join("mire_config.json")
+    }
+
+    pub fn load() -> Config {
+        // Le fichier peut être en cours de remplacement par l'autre processus : on réessaie.
+        for _ in 0..5 {
+            match std::fs::read(Self::path()) {
+                Ok(bytes) => {
+                    if let Ok(mut cfg) = serde_json::from_slice::<Config>(&bytes) {
+                        cfg.sanitize();
+                        return cfg;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+                Err(_) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        Config::default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::path();
+        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, json)?;
+        let mut last = Ok(());
+        for _ in 0..5 {
+            last = std::fs::rename(&tmp, &path);
+            if last.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        last
+    }
+
+    pub fn sanitize(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile::default());
+        }
+        if self.active >= self.profiles.len() {
+            self.active = 0;
+        }
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profiles[self.active.min(self.profiles.len() - 1)]
+    }
+
+    pub fn profile_mut(&mut self) -> &mut Profile {
+        let i = self.active.min(self.profiles.len() - 1);
+        &mut self.profiles[i]
+    }
+}

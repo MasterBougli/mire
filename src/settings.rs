@@ -1,0 +1,2491 @@
+//! Fenêtre de réglages (egui) : éditeur de calques, bibliothèque, profils, position, options.
+//!
+//! Chaque modification est enregistrée dans le fichier de configuration puis signalée à
+//! l'overlay, qui se met à jour instantanément : on voit le résultat en jeu en direct.
+
+use crate::config::*;
+use crate::presets::{self, Preset};
+use crate::render::{self, Animator, ImageCache, Input};
+use crate::uictl::{self, UiRequest, UiResponse};
+use crate::{icon, win};
+use eframe::egui::{
+    self, Align, Align2, Button, Color32, ColorImage, CornerRadius, FontFamily, FontId, Key,
+    Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, TextureHandle,
+    TextureOptions, Ui, Vec2, pos2, vec2,
+};
+use std::cell::Cell;
+use std::ops::RangeInclusive;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+// ---------------------------------------------------------------------------
+// Thème
+// ---------------------------------------------------------------------------
+
+const ACCENT: Color32 = Color32::from_rgb(61, 220, 151);
+const ACCENT_DIM: Color32 = Color32::from_rgb(30, 92, 68);
+const DANGER: Color32 = Color32::from_rgb(240, 96, 96);
+const WARN: Color32 = Color32::from_rgb(240, 196, 90);
+const BG0: Color32 = Color32::from_rgb(12, 14, 18);
+const BG1: Color32 = Color32::from_rgb(18, 21, 27);
+const BG2: Color32 = Color32::from_rgb(26, 30, 38);
+const BG3: Color32 = Color32::from_rgb(36, 41, 52);
+const LINE: Color32 = Color32::from_rgb(40, 45, 57);
+const TEXT: Color32 = Color32::from_rgb(222, 226, 233);
+const DIM: Color32 = Color32::from_rgb(134, 142, 158);
+const UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+
+fn bold() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+fn c32(rgb: Rgb) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let load = |f: &str| std::fs::read(Path::new(&dir).join("Fonts").join(f)).ok();
+    let mut add = |key: &str, file: &str| -> bool {
+        match load(file) {
+            Some(bytes) => {
+                fonts
+                    .font_data
+                    .insert(key.into(), Arc::new(egui::FontData::from_owned(bytes)));
+                true
+            }
+            None => false,
+        }
+    };
+    let has_regular = add("segoe", "segoeui.ttf");
+    let has_semibold = add("segoe_sb", "seguisb.ttf");
+    let has_symbols = add("segoe_sym", "seguisym.ttf");
+
+    let defaults = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut prop: Vec<String> = Vec::new();
+    if has_regular {
+        prop.push("segoe".into());
+    }
+    prop.extend(defaults);
+    if has_symbols {
+        prop.push("segoe_sym".into());
+    }
+    let mut strong: Vec<String> = Vec::new();
+    if has_semibold {
+        strong.push("segoe_sb".into());
+    }
+    strong.extend(prop.iter().cloned());
+    fonts.families.insert(FontFamily::Proportional, prop);
+    fonts.families.insert(bold(), strong);
+    ctx.set_fonts(fonts);
+}
+
+fn setup_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG0;
+    v.window_fill = BG1;
+    v.window_stroke = Stroke::new(1.0, LINE);
+    v.extreme_bg_color = Color32::from_rgb(9, 10, 13);
+    v.faint_bg_color = BG2;
+    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = ACCENT_DIM;
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.slider_trailing_fill = true;
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    let r = CornerRadius::same(6);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = BG1;
+    w.noninteractive.weak_bg_fill = BG1;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.noninteractive.corner_radius = r;
+    w.inactive.bg_fill = BG3;
+    w.inactive.weak_bg_fill = BG2;
+    w.inactive.bg_stroke = Stroke::NONE;
+    w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.inactive.corner_radius = r;
+    w.hovered.bg_fill = Color32::from_rgb(52, 59, 74);
+    w.hovered.weak_bg_fill = BG3;
+    w.hovered.bg_stroke = Stroke::new(1.0, ACCENT_DIM);
+    w.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    w.hovered.corner_radius = r;
+    w.active.bg_fill = ACCENT_DIM;
+    w.active.weak_bg_fill = ACCENT_DIM;
+    w.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    w.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    w.active.corner_radius = r;
+    w.open.bg_fill = BG3;
+    w.open.weak_bg_fill = BG3;
+    w.open.bg_stroke = Stroke::new(1.0, LINE);
+    w.open.fg_stroke = Stroke::new(1.0, TEXT);
+    w.open.corner_radius = r;
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.all_styles_mut(|s| {
+        use egui::TextStyle;
+        s.spacing.item_spacing = vec2(8.0, 7.0);
+        s.spacing.button_padding = vec2(10.0, 5.0);
+        s.spacing.slider_width = 140.0;
+        s.spacing.interact_size.y = 24.0;
+        s.spacing.combo_width = 180.0;
+        s.text_styles
+            .insert(TextStyle::Body, FontId::proportional(14.0));
+        s.text_styles
+            .insert(TextStyle::Button, FontId::proportional(14.0));
+        s.text_styles
+            .insert(TextStyle::Small, FontId::proportional(12.0));
+        s.text_styles
+            .insert(TextStyle::Heading, FontId::new(22.0, bold()));
+        s.text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(12.5));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Petits widgets
+// ---------------------------------------------------------------------------
+
+fn card() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(BG1)
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0, LINE))
+        .inner_margin(Margin::same(14))
+}
+
+fn title(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .family(bold())
+            .size(15.5)
+            .color(Color32::WHITE),
+    );
+}
+
+fn hint(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.5).color(DIM));
+}
+
+fn page_header(ui: &mut Ui, heading: &str, subtitle: &str) {
+    ui.label(
+        RichText::new(heading)
+            .family(bold())
+            .size(22.0)
+            .color(Color32::WHITE),
+    );
+    ui.label(RichText::new(subtitle).color(DIM));
+    ui.add_space(12.0);
+}
+
+/// Interrupteur on / off.
+fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    let bg = Color32::from_rgb(
+        lerp(BG3.r(), ACCENT.r()),
+        lerp(BG3.g(), ACCENT.g()),
+        lerp(BG3.b(), ACCENT.b()),
+    );
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(11), bg);
+    let x = rect.left() + 11.0 + (rect.width() - 22.0) * t;
+    p.circle_filled(pos2(x, rect.center().y), 8.0, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .min_col_width(92.0)
+        .spacing([10.0, 8.0])
+        .show(ui, add);
+}
+
+fn slider(
+    ui: &mut Ui,
+    label: &str,
+    v: &mut f32,
+    range: RangeInclusive<f32>,
+    step: f64,
+    suffix: &str,
+) {
+    ui.label(label);
+    let decimals = if step >= 1.0 { 0 } else { 1 };
+    ui.add(
+        egui::Slider::new(v, range)
+            .step_by(step)
+            .fixed_decimals(decimals)
+            .suffix(suffix),
+    );
+    ui.end_row();
+}
+
+fn percent(ui: &mut Ui, label: &str, v: &mut f32) {
+    ui.label(label);
+    let mut pct = (*v * 100.0).round();
+    if ui
+        .add(
+            egui::Slider::new(&mut pct, 0.0..=100.0)
+                .step_by(1.0)
+                .fixed_decimals(0)
+                .suffix(" %"),
+        )
+        .changed()
+    {
+        *v = pct / 100.0;
+    }
+    ui.end_row();
+}
+
+fn color_button(ui: &mut Ui, rgb: &mut Rgb) {
+    let mut c = c32(*rgb);
+    if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque)
+        .changed()
+    {
+        *rgb = [c.r(), c.g(), c.b()];
+    }
+    ui.label(
+        RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+            .monospace()
+            .color(DIM),
+    );
+}
+
+fn swatches(ui: &mut Ui, rgb: &mut Rgb) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for sw in SWATCHES {
+            let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(4), c32(sw));
+            let stroke = if *rgb == sw {
+                Stroke::new(2.0, Color32::WHITE)
+            } else if resp.hovered() {
+                Stroke::new(1.0, DIM)
+            } else {
+                Stroke::new(1.0, LINE)
+            };
+            p.rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Outside);
+            if resp.clicked() {
+                *rgb = sw;
+            }
+        }
+    });
+}
+
+fn snap(p: Pos2, ppp: f32) -> Pos2 {
+    pos2((p.x * ppp).round() / ppp, (p.y * ppp).round() / ppp)
+}
+
+fn gradient(p: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), top);
+    m.colored_vertex(rect.right_top(), top);
+    m.colored_vertex(rect.left_bottom(), bottom);
+    m.colored_vertex(rect.right_bottom(), bottom);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    p.add(egui::Shape::mesh(m));
+}
+
+fn paint_background(p: &egui::Painter, rect: Rect, bg: u8) {
+    match bg {
+        1 => {
+            p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(214, 219, 226));
+        }
+        2 => {
+            p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(30, 33, 40));
+            let s = 14.0;
+            let cols = (rect.width() / s).ceil() as i32;
+            let rows = (rect.height() / s).ceil() as i32;
+            for y in 0..rows {
+                for x in 0..cols {
+                    if (x + y) % 2 == 0 {
+                        let r = Rect::from_min_size(
+                            rect.min + vec2(x as f32 * s, y as f32 * s),
+                            vec2(s, s),
+                        );
+                        p.rect_filled(r, CornerRadius::ZERO, Color32::from_rgb(42, 46, 56));
+                    }
+                }
+            }
+        }
+        3 => {
+            let horizon = rect.top() + rect.height() * 0.6;
+            gradient(
+                p,
+                Rect::from_min_max(rect.min, pos2(rect.right(), horizon)),
+                Color32::from_rgb(78, 136, 200),
+                Color32::from_rgb(196, 218, 234),
+            );
+            gradient(
+                p,
+                Rect::from_min_max(pos2(rect.left(), horizon), rect.max),
+                Color32::from_rgb(128, 112, 90),
+                Color32::from_rgb(74, 63, 52),
+            );
+        }
+        _ => {
+            p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(24, 27, 34));
+        }
+    }
+}
+
+fn key_to_vk(key: Key) -> Option<u32> {
+    Some(match key {
+        Key::ArrowLeft => 0x25,
+        Key::ArrowUp => 0x26,
+        Key::ArrowRight => 0x27,
+        Key::ArrowDown => 0x28,
+        Key::Space => 0x20,
+        Key::Enter => 0x0D,
+        Key::Tab => 0x09,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::Home => 0x24,
+        Key::End => 0x23,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::Minus => 0xBD,
+        Key::Plus | Key::Equals => 0xBB,
+        Key::Comma => 0xBC,
+        Key::Period => 0xBE,
+        _ => {
+            let name = key.name();
+            let mut chars = name.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                let c = c.to_ascii_uppercase();
+                if c.is_ascii_alphanumeric() {
+                    return Some(c as u32);
+                }
+            }
+            let n: u32 = name.strip_prefix('F')?.parse().ok()?;
+            if (1..=24).contains(&n) {
+                return Some(0x6F + n);
+            }
+            return None;
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Application
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Editor,
+    Library,
+    Profiles,
+    Position,
+    Options,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HotkeyField {
+    Toggle,
+    Next,
+    Prev,
+    Open,
+}
+
+impl HotkeyField {
+    const ALL: [HotkeyField; 4] = [
+        HotkeyField::Toggle,
+        HotkeyField::Next,
+        HotkeyField::Prev,
+        HotkeyField::Open,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            HotkeyField::Toggle => "Afficher / masquer le réticule",
+            HotkeyField::Next => "Profil suivant",
+            HotkeyField::Prev => "Profil précédent",
+            HotkeyField::Open => "Ouvrir les réglages",
+        }
+    }
+    fn slot(self, h: &mut Hotkeys) -> &mut Option<Hotkey> {
+        match self {
+            HotkeyField::Toggle => &mut h.toggle,
+            HotkeyField::Next => &mut h.next_profile,
+            HotkeyField::Prev => &mut h.prev_profile,
+            HotkeyField::Open => &mut h.open_settings,
+        }
+    }
+}
+
+struct Thumb {
+    tex: TextureHandle,
+    size: f32,
+}
+
+pub struct App {
+    cfg: Config,
+    saved: Config,
+    last_save: Instant,
+    page: Page,
+    selected: usize,
+    animator: Animator,
+    last_frame: Instant,
+    images: ImageCache,
+    preview: Option<TextureHandle>,
+    logo: TextureHandle,
+    presets: Vec<Preset>,
+    thumbs: Vec<Thumb>,
+    code_input: String,
+    toast: Option<(String, bool, Instant)>,
+    capture: Option<HotkeyField>,
+    monitors: Vec<win::Monitor>,
+    file_changed: Arc<AtomicBool>,
+    host_ok: bool,
+    last_host_check: Instant,
+    confirm_delete: bool,
+    /// Demande de capture envoyée par le serveur MCP.
+    ui_flag: Arc<AtomicBool>,
+    ui_job: Option<UiJob>,
+    scroll_to: Option<f32>,
+    /// Défilement maximal de la zone principale affichée (pour borner `scroll_to`).
+    scroll_max: f32,
+    open_add_menu: bool,
+}
+
+/// Capture de la fenêtre demandée par le serveur MCP.
+struct UiJob {
+    req: UiRequest,
+    frames: u32,
+    started: Instant,
+    done: Arc<AtomicBool>,
+}
+
+thread_local! {
+    /// Force l'ouverture de toutes les sections (capture « tout déplié »).
+    static FORCE_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+fn modified(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+pub fn run() {
+    if !win::single_instance("Local\\MireSettings") {
+        win::focus_window(win::find_settings());
+        return;
+    }
+    let icon = egui::IconData {
+        rgba: icon::icon_rgba(64),
+        width: 64,
+        height: 64,
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(win::SETTINGS_TITLE)
+            .with_inner_size([1340.0, 860.0])
+            .with_min_inner_size([1140.0, 700.0])
+            .with_icon(Arc::new(icon)),
+        renderer: eframe::Renderer::Glow,
+        centered: true,
+        ..Default::default()
+    };
+    let _ = eframe::run_native("Mire", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        setup_theme(&cc.egui_ctx);
+
+        let cfg = Config::load();
+        if !Config::path().exists() {
+            let _ = cfg.save();
+        }
+
+        // Surveille le fichier : l'overlay peut changer le profil actif ou la visibilité.
+        // Surveille aussi les demandes de capture du serveur MCP.
+        let flag = Arc::new(AtomicBool::new(false));
+        let ui_flag = Arc::new(AtomicBool::new(false));
+        {
+            let flag = flag.clone();
+            let ui_flag = ui_flag.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let path = Config::path();
+                let req = uictl::request_path();
+                let mut last = modified(&path);
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let m = modified(&path);
+                    if m != last {
+                        last = m;
+                        flag.store(true, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    }
+                    if req.exists() && !ui_flag.load(Ordering::SeqCst) {
+                        ui_flag.store(true, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
+
+        let logo_pm = icon::draw_icon(64);
+        let logo = cc.egui_ctx.load_texture(
+            "logo",
+            ColorImage::from_rgba_premultiplied([64, 64], logo_pm.data()),
+            TextureOptions::LINEAR,
+        );
+
+        Self {
+            saved: cfg.clone(),
+            cfg,
+            last_save: Instant::now(),
+            page: Page::Editor,
+            selected: 0,
+            animator: Animator::default(),
+            last_frame: Instant::now(),
+            images: ImageCache::default(),
+            preview: None,
+            logo,
+            presets: presets::all(),
+            thumbs: Vec::new(),
+            code_input: String::new(),
+            toast: None,
+            capture: None,
+            monitors: win::monitors(),
+            file_changed: flag,
+            host_ok: win::host_running(),
+            last_host_check: Instant::now(),
+            confirm_delete: false,
+            ui_flag,
+            ui_job: None,
+            scroll_to: None,
+            scroll_max: f32::MAX,
+            open_add_menu: false,
+        }
+    }
+
+    fn notify(&mut self, msg: impl Into<String>, ok: bool) {
+        self.toast = Some((msg.into(), ok, Instant::now()));
+    }
+
+    fn set_active(&mut self, i: usize) {
+        if i < self.cfg.profiles.len() {
+            self.cfg.active = i;
+            let n = self.cfg.profile().layers.len();
+            self.selected = self.selected.min(n.saturating_sub(1));
+            self.animator.reset();
+            self.confirm_delete = false;
+        }
+    }
+
+    // --- Synchronisation ----------------------------------------------------
+
+    fn sync_external(&mut self) {
+        if !self.file_changed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let disk = Config::load();
+        if disk == self.saved {
+            return;
+        }
+        if self.cfg == self.saved {
+            // Aucune modification locale en attente : on reprend tout le fichier
+            // (changement fait par l'overlay ou par le serveur MCP).
+            let layers_changed = disk.profile().layers.len() != self.cfg.profile().layers.len();
+            self.cfg = disk.clone();
+            self.saved = disk;
+            let n = self.cfg.profile().layers.len();
+            self.selected = self.selected.min(n.saturating_sub(1));
+            if layers_changed {
+                self.animator.reset();
+            }
+            return;
+        }
+        // Modifications locales en cours : on ne reprend que le profil actif et la visibilité.
+        if disk.active < self.cfg.profiles.len() && disk.active != self.cfg.active {
+            self.set_active(disk.active);
+        }
+        self.cfg.options.visible = disk.options.visible;
+        self.saved.active = self.cfg.active;
+        self.saved.options.visible = self.cfg.options.visible;
+    }
+
+    // --- Captures demandées par le serveur MCP ------------------------------
+
+    fn poll_ui_request(&mut self, ctx: &egui::Context) {
+        if self.ui_job.is_none() && self.ui_flag.load(Ordering::SeqCst) {
+            let path = uictl::request_path();
+            let bytes = std::fs::read(&path);
+            let _ = std::fs::remove_file(&path);
+            self.ui_flag.store(false, Ordering::SeqCst);
+            match bytes.map(|b| serde_json::from_slice::<UiRequest>(&b)) {
+                Ok(Ok(req)) => self.start_ui_job(req),
+                Ok(Err(e)) => write_ui_response(&UiResponse {
+                    error: format!("demande illisible : {e}"),
+                    ..Default::default()
+                }),
+                Err(_) => {}
+            }
+        }
+        let Some(job) = &mut self.ui_job else {
+            FORCE_OPEN.with(|f| f.set(false));
+            return;
+        };
+        FORCE_OPEN.with(|f| f.set(job.req.expand_all));
+        ctx.request_repaint();
+        if job.frames > 0 {
+            // Quelques images pour que la mise en page se stabilise, puis capture.
+            job.frames -= 1;
+            if job.frames == 0 {
+                let done = job.done.clone();
+                let id = job.req.id;
+                ctx.request_screenshot(move |img| {
+                    write_ui_response(&save_capture(id, &img));
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+            return;
+        }
+        let timed_out = job.started.elapsed() > Duration::from_secs(6);
+        if job.done.load(Ordering::SeqCst) || timed_out {
+            if timed_out && !job.done.load(Ordering::SeqCst) {
+                write_ui_response(&UiResponse {
+                    id: job.req.id,
+                    error: "la capture n'a pas abouti (fenêtre réduite ?)".into(),
+                    ..Default::default()
+                });
+            }
+            self.ui_job = None;
+            self.scroll_to = None;
+            self.open_add_menu = false;
+            egui::Popup::close_all(ctx);
+            FORCE_OPEN.with(|f| f.set(false));
+        }
+    }
+
+    fn start_ui_job(&mut self, req: UiRequest) {
+        if let Some(p) = req.profile {
+            self.set_active(p);
+        }
+        self.page = match req.page.as_str() {
+            "library" => Page::Library,
+            "profiles" => Page::Profiles,
+            "position" => Page::Position,
+            "options" => Page::Options,
+            _ => Page::Editor,
+        };
+        if let Some(l) = req.layer {
+            if l < self.cfg.profile().layers.len() {
+                self.selected = l;
+            }
+        }
+        self.scroll_to = Some(req.scroll.max(0.0));
+        self.open_add_menu = req.open_add_menu;
+        self.confirm_delete = false;
+        self.ui_job = Some(UiJob {
+            req,
+            frames: 6,
+            started: Instant::now(),
+            done: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    fn poll_host(&mut self, ctx: &egui::Context) {
+        if self.last_host_check.elapsed() >= Duration::from_secs(1) {
+            self.host_ok = win::host_running();
+            self.last_host_check = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn autosave(&mut self, ctx: &egui::Context) {
+        if self.cfg == self.saved {
+            return;
+        }
+        if self.last_save.elapsed() >= Duration::from_millis(40) {
+            self.cfg.sanitize();
+            match self.cfg.save() {
+                Ok(()) => {
+                    self.saved = self.cfg.clone();
+                    win::post_host(win::WM_MIRE_RELOAD, 0);
+                }
+                Err(e) => self.notify(format!("Enregistrement impossible : {e}"), false),
+            }
+            self.last_save = Instant::now();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(45));
+        }
+    }
+
+    // --- Raccourcis ---------------------------------------------------------
+
+    fn begin_capture(&mut self, f: HotkeyField) {
+        self.capture = Some(f);
+        // L'overlay libère ses raccourcis pour qu'on puisse les saisir ici.
+        win::post_host(win::WM_MIRE_SUSPEND_HOTKEYS, 1);
+    }
+
+    fn end_capture(&mut self) {
+        self.capture = None;
+        win::post_host(win::WM_MIRE_SUSPEND_HOTKEYS, 0);
+    }
+
+    fn handle_capture(&mut self, ctx: &egui::Context) {
+        let Some(field) = self.capture else { return };
+        let events = ctx.input(|i| i.events.clone());
+        for ev in events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
+                if key == Key::Escape {
+                    self.end_capture();
+                    return;
+                }
+                if (key == Key::Backspace || key == Key::Delete) && !modifiers.any() {
+                    *field.slot(&mut self.cfg.options.hotkeys) = None;
+                    self.end_capture();
+                    return;
+                }
+                if let Some(vk) = key_to_vk(key) {
+                    *field.slot(&mut self.cfg.options.hotkeys) = Some(Hotkey {
+                        ctrl: modifiers.ctrl,
+                        alt: modifiers.alt,
+                        shift: modifiers.shift,
+                        win: false,
+                        vk,
+                    });
+                    self.end_capture();
+                    return;
+                }
+            }
+        }
+    }
+
+    // --- Actions ------------------------------------------------------------
+
+    fn import_code(&mut self) {
+        match Profile::from_code(&self.code_input) {
+            Some(p) => {
+                let name = p.name.clone();
+                self.cfg.profiles.push(p);
+                self.set_active(self.cfg.profiles.len() - 1);
+                self.code_input.clear();
+                self.notify(format!("Profil « {name} » importé"), true);
+            }
+            None => self.notify("Code invalide : il doit commencer par MIRE1:", false),
+        }
+    }
+
+    fn export_png(&mut self) {
+        let name: String = self
+            .cfg
+            .profile()
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.png", name.trim()))
+            .add_filter("Image PNG", &["png"])
+            .save_file()
+        else {
+            return;
+        };
+        let pm = render::render(&self.cfg.profile().layers, None, &mut self.images);
+        match pm.save_png(&path) {
+            Ok(()) => self.notify("Image exportée", true),
+            Err(e) => self.notify(format!("Export impossible : {e}"), false),
+        }
+    }
+
+    fn ensure_thumbs(&mut self, ctx: &egui::Context) {
+        if !self.thumbs.is_empty() {
+            return;
+        }
+        for (i, p) in self.presets.iter().enumerate() {
+            let pm = render::render(&p.layers, None, &mut self.images);
+            let img = ColorImage::from_rgba_premultiplied(
+                [pm.width() as usize, pm.height() as usize],
+                pm.data(),
+            );
+            let tex = ctx.load_texture(format!("preset-{i}"), img, TextureOptions::NEAREST);
+            self.thumbs.push(Thumb {
+                tex,
+                size: pm.width() as f32,
+            });
+        }
+    }
+
+    // --- Mise en page -------------------------------------------------------
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(30.0, 30.0)));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("MIRE")
+                    .family(bold())
+                    .size(19.0)
+                    .color(Color32::WHITE),
+            );
+            ui.label(RichText::new("Réticule overlay").color(DIM));
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.host_ok {
+                    ui.label(RichText::new("● Overlay actif").color(ACCENT));
+                } else {
+                    if ui.button("Démarrer l'overlay").clicked() {
+                        win::spawn_self("--no-settings");
+                        self.last_host_check = Instant::now() - Duration::from_millis(700);
+                    }
+                    ui.label(RichText::new("● Overlay arrêté").color(DANGER));
+                }
+                ui.add_space(16.0);
+                let mut vis = self.cfg.options.visible;
+                if toggle(ui, &mut vis).changed() {
+                    self.cfg.options.visible = vis;
+                }
+                ui.label("Réticule affiché");
+                ui.add_space(16.0);
+
+                let active = self.cfg.active;
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt("profile_combo")
+                    .width(180.0)
+                    .selected_text(self.cfg.profile().name.clone())
+                    .show_ui(ui, |ui| {
+                        for (i, p) in self.cfg.profiles.iter().enumerate() {
+                            if ui.selectable_label(i == active, p.name.as_str()).clicked() {
+                                chosen = Some(i);
+                            }
+                        }
+                    });
+                if let Some(i) = chosen {
+                    self.set_active(i);
+                }
+                ui.label(RichText::new("Profil").color(DIM));
+            });
+        });
+    }
+
+    fn nav(&mut self, ui: &mut Ui) {
+        let pages = [
+            (Page::Editor, "✎", "Éditeur"),
+            (Page::Library, "▦", "Bibliothèque"),
+            (Page::Profiles, "☰", "Profils"),
+            (Page::Position, "✥", "Position"),
+            (Page::Options, "⚙", "Options"),
+        ];
+        for (page, icon, label) in pages {
+            let selected = self.page == page;
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+            let p = ui.painter();
+            let fill = if selected {
+                BG3
+            } else if resp.hovered() {
+                BG2
+            } else {
+                Color32::TRANSPARENT
+            };
+            p.rect_filled(rect, CornerRadius::same(8), fill);
+            if selected {
+                p.rect_filled(
+                    Rect::from_min_size(pos2(rect.left(), rect.top() + 9.0), vec2(3.0, 20.0)),
+                    CornerRadius::same(2),
+                    ACCENT,
+                );
+            }
+            p.text(
+                pos2(rect.left() + 17.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                icon,
+                FontId::proportional(16.0),
+                if selected { ACCENT } else { DIM },
+            );
+            p.text(
+                pos2(rect.left() + 42.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(14.5),
+                if selected { Color32::WHITE } else { TEXT },
+            );
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.page = page;
+                self.confirm_delete = false;
+            }
+            ui.add_space(2.0);
+        }
+
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.label(RichText::new("Mire 1.0").size(11.5).color(DIM));
+            if let Some(h) = self.cfg.options.hotkeys.toggle {
+                ui.label(
+                    RichText::new(format!("{} : afficher / masquer", h.label()))
+                        .size(11.5)
+                        .color(DIM),
+                );
+            }
+        });
+    }
+
+    // --- Éditeur ------------------------------------------------------------
+
+    fn editor(&mut self, ui: &mut Ui) {
+        egui::Panel::left("layers_panel")
+            .exact_size(256.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(card().outer_margin(Margin {
+                left: 0,
+                right: 12,
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ui, |ui| self.layers_panel(ui));
+        egui::Panel::right("props_panel")
+            .exact_size(372.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(card().outer_margin(Margin {
+                left: 12,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ui, |ui| self.props_panel(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.preview_panel(ui));
+    }
+
+    fn layers_panel(&mut self, ui: &mut Ui) {
+        let mut add: Option<LayerKind> = None;
+        ui.horizontal(|ui| {
+            title(ui, "Calques");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let menu = ui.menu_button(RichText::new("+ Ajouter").color(ACCENT), |ui| {
+                    for k in LayerKind::ALL {
+                        if ui.button(k.label()).clicked() {
+                            add = Some(k);
+                            ui.close();
+                        }
+                    }
+                });
+                if self.open_add_menu {
+                    let id = egui::Popup::default_response_id(&menu.response);
+                    if !egui::Popup::is_id_open(ui.ctx(), id) {
+                        egui::Popup::open_id(ui.ctx(), id);
+                    }
+                }
+            });
+        });
+        if let Some(k) = add {
+            let layers = &mut self.cfg.profile_mut().layers;
+            layers.push(Layer::new(k));
+            self.selected = layers.len() - 1;
+        }
+        hint(ui, "Le calque du haut est dessiné par-dessus les autres.");
+        ui.add_space(4.0);
+
+        let n = self.cfg.profile().layers.len();
+        let mut select = None;
+        let mut toggle_vis = None;
+        let list_h = (ui.available_height() - 46.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if n == 0 {
+                    hint(ui, "Aucun calque. Ajoute-en un avec « + Ajouter ».");
+                }
+                for i in (0..n).rev() {
+                    let l = &self.cfg.profile().layers[i];
+                    let (clicked, eye) = layer_row(ui, i, l, self.selected == i);
+                    if eye {
+                        toggle_vis = Some(i);
+                    } else if clicked {
+                        select = Some(i);
+                    }
+                    ui.add_space(3.0);
+                }
+            });
+        if let Some(i) = toggle_vis {
+            let l = &mut self.cfg.profile_mut().layers[i];
+            l.visible = !l.visible;
+        }
+        if let Some(i) = select {
+            self.selected = i;
+        }
+
+        ui.add_space(6.0);
+        let sel = self.selected;
+        let has = sel < n;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(has && sel + 1 < n, Button::new("⬆"))
+                .on_hover_text("Monter le calque")
+                .clicked()
+            {
+                self.cfg.profile_mut().layers.swap(sel, sel + 1);
+                self.selected = sel + 1;
+                self.animator.reset();
+            }
+            if ui
+                .add_enabled(has && sel > 0, Button::new("⬇"))
+                .on_hover_text("Descendre le calque")
+                .clicked()
+            {
+                self.cfg.profile_mut().layers.swap(sel, sel - 1);
+                self.selected = sel - 1;
+                self.animator.reset();
+            }
+            if ui.add_enabled(has, Button::new("⧉ Dupliquer")).clicked() {
+                let layers = &mut self.cfg.profile_mut().layers;
+                let mut copy = layers[sel].clone();
+                copy.name = format!("{} (copie)", copy.display_name());
+                layers.insert(sel + 1, copy);
+                self.selected = sel + 1;
+                self.animator.reset();
+            }
+            if ui
+                .add_enabled(has, Button::new(RichText::new("🗑").color(DANGER)))
+                .on_hover_text("Supprimer le calque")
+                .clicked()
+            {
+                let layers = &mut self.cfg.profile_mut().layers;
+                layers.remove(sel);
+                self.selected = sel.min(layers.len().saturating_sub(1));
+                self.animator.reset();
+            }
+        });
+    }
+
+    fn props_panel(&mut self, ui: &mut Ui) {
+        let n = self.cfg.profile().layers.len();
+        if self.selected >= n {
+            title(ui, "Propriétés");
+            hint(ui, "Sélectionne ou ajoute un calque pour le modifier.");
+            return;
+        }
+        let sel = self.selected;
+        let mut notice: Option<(String, bool)> = None;
+        let sc_out = scroll_area(self.scroll_to.map(|y| y.min(self.scroll_max))).show(ui, |ui| {
+            let l = &mut self.cfg.profile_mut().layers[sel];
+            layer_props(ui, l, &mut notice);
+        });
+        self.scroll_max = (sc_out.content_size.y - sc_out.inner_rect.height()).max(0.0);
+        if let Some((m, ok)) = notice {
+            self.notify(m, ok);
+        }
+    }
+
+    fn preview_panel(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            title(ui, "Aperçu");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let zoom = &mut self.cfg.options.preview_zoom;
+                if ui.add_enabled(*zoom < 10.0, Button::new("+")).clicked() {
+                    *zoom = (zoom.round() + 1.0).min(10.0);
+                }
+                ui.label(RichText::new(format!("{:.0}×", zoom.round())).monospace());
+                if ui.add_enabled(*zoom > 1.0, Button::new("−")).clicked() {
+                    *zoom = (zoom.round() - 1.0).max(1.0);
+                }
+                ui.label(RichText::new("Zoom").color(DIM));
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Fond").color(DIM));
+            for (i, name) in ["Sombre", "Clair", "Damier", "Décor"].iter().enumerate() {
+                let on = self.cfg.options.preview_bg == i as u8;
+                if ui.selectable_label(on, *name).clicked() {
+                    self.cfg.options.preview_bg = i as u8;
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        let size = vec2(
+            ui.available_width(),
+            (ui.available_height() - 34.0).max(160.0),
+        );
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let bg = self.cfg.options.preview_bg;
+        let painter = ui.painter_at(rect);
+        paint_background(&painter, rect, bg);
+
+        // Clic gauche / droit maintenu sur l'aperçu = déclencheurs des animations.
+        let (pd, sd) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down()));
+        let over = resp.hovered() || resp.is_pointer_button_down_on();
+        let input = Input {
+            left: pd && over,
+            right: sd && over,
+        };
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+
+        let layers = &self.cfg.profiles[self.cfg.active].layers;
+        let animated = render::has_animation(layers);
+        let fx = self.animator.update(layers, input, dt);
+        let pm = render::render(layers, Some(&fx), &mut self.images);
+        let (w, h) = (pm.width() as f32, pm.height() as f32);
+        let img = ColorImage::from_rgba_premultiplied(
+            [pm.width() as usize, pm.height() as usize],
+            pm.data(),
+        );
+        let tex = match &mut self.preview {
+            Some(t) => {
+                t.set(img, TextureOptions::NEAREST);
+                t.clone()
+            }
+            None => {
+                let t = ctx.load_texture("preview", img, TextureOptions::NEAREST);
+                self.preview = Some(t.clone());
+                t
+            }
+        };
+
+        let ppp = ctx.pixels_per_point();
+        let zoom = self.cfg.options.preview_zoom.round().max(1.0);
+        let sz = vec2(w, h) * zoom / ppp;
+        let min = snap(rect.center() - sz / 2.0, ppp);
+        painter.image(tex.id(), Rect::from_min_size(min, sz), UV, Color32::WHITE);
+
+        // Encart à la taille réelle (1 pixel du réticule = 1 pixel de l'écran).
+        let inset =
+            Rect::from_min_size(rect.right_bottom() - vec2(132.0, 132.0), vec2(120.0, 120.0));
+        let ip = ui.painter_at(inset);
+        paint_background(&ip, inset, bg);
+        let s1 = vec2(w, h) / ppp;
+        let m1 = snap(inset.center() - s1 / 2.0, ppp);
+        ip.image(tex.id(), Rect::from_min_size(m1, s1), UV, Color32::WHITE);
+        ip.rect_stroke(
+            inset,
+            CornerRadius::same(6),
+            Stroke::new(1.0, LINE),
+            StrokeKind::Inside,
+        );
+        let label_col = if bg == 1 { BG3 } else { DIM };
+        ip.text(
+            inset.left_top() + vec2(7.0, 5.0),
+            Align2::LEFT_TOP,
+            "Taille réelle",
+            FontId::proportional(11.0),
+            label_col,
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, LINE),
+            StrokeKind::Inside,
+        );
+
+        if animated || input.left || input.right {
+            ctx.request_repaint();
+        }
+
+        ui.add_space(6.0);
+        hint(
+            ui,
+            &format!(
+                "Clic gauche / droit maintenu sur l'aperçu : teste les animations.  ·  {}×{} px",
+                pm.width(),
+                pm.height()
+            ),
+        );
+    }
+
+    // --- Bibliothèque ---------------------------------------------------------
+
+    fn library(&mut self, ui: &mut Ui) {
+        page_header(
+            ui,
+            "Bibliothèque",
+            "« Appliquer » remplace les calques du profil actif. « + Profil » crée un nouveau profil avec ce réticule.",
+        );
+        card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                title(ui, "Code de partage");
+                ui.add(
+                    TextEdit::singleline(&mut self.code_input)
+                        .hint_text("Colle un code MIRE1:… ici")
+                        .desired_width(420.0),
+                );
+                if ui.button("Importer comme nouveau profil").clicked() {
+                    self.import_code();
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        self.ensure_thumbs(ui.ctx());
+        let mut action: Option<(usize, bool)> = None;
+        let sc_out = scroll_area(self.scroll_to.map(|y| y.min(self.scroll_max))).show(ui, |ui| {
+                // Autant de colonnes que possible, cartes élargies pour remplir la ligne.
+                let gap = 12.0;
+                let avail = ui.available_width() - 2.0;
+                let cols = ((avail + gap) / (178.0 + gap)).floor().max(1.0);
+                let card_w = ((avail - gap * (cols - 1.0)) / cols).floor().max(178.0);
+                // Une rubrique par groupe (Statiques, Animés, Recul), dans l'ordre de la liste.
+                let mut groups: Vec<&'static str> = Vec::new();
+                for p in &self.presets {
+                    if !groups.contains(&p.group) {
+                        groups.push(p.group);
+                    }
+                }
+                for (gi, g) in groups.iter().enumerate() {
+                    if gi > 0 {
+                        ui.add_space(18.0);
+                    }
+                    title(ui, g);
+                    if *g == "Recul" {
+                        hint(
+                            ui,
+                            "Le centre, la barre du haut ou celle du bas bougent tant que le clic gauche est maintenu. \
+                             Effet visuel piloté par la souris : il ne suit pas le recul réel du jeu.",
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(gap, gap);
+                        for i in 0..self.presets.len() {
+                            if self.presets[i].group != *g {
+                                continue;
+                            }
+                            if let Some(new_profile) =
+                                preset_card(ui, &self.presets[i], &self.thumbs[i], card_w)
+                            {
+                                action = Some((i, new_profile));
+                            }
+                        }
+                    });
+                }
+            });
+        self.scroll_max = (sc_out.content_size.y - sc_out.inner_rect.height()).max(0.0);
+
+        if let Some((i, new_profile)) = action {
+            let preset = &self.presets[i];
+            let layers = preset.layers.clone();
+            let name = preset.name;
+            if new_profile {
+                self.cfg.profiles.push(Profile {
+                    name: name.to_string(),
+                    layers,
+                    ..Default::default()
+                });
+                self.set_active(self.cfg.profiles.len() - 1);
+                self.notify(format!("Nouveau profil « {name} » créé"), true);
+            } else {
+                self.cfg.profile_mut().layers = layers;
+                self.selected = 0;
+                self.animator.reset();
+                let profile = self.cfg.profile().name.clone();
+                self.notify(format!("« {name} » appliqué au profil « {profile} »"), true);
+            }
+        }
+    }
+
+    // --- Profils --------------------------------------------------------------
+
+    fn profiles(&mut self, ui: &mut Ui) {
+        page_header(
+            ui,
+            "Profils",
+            "Un profil regroupe un réticule et sa position. Crée-en un par jeu et passe de l'un à l'autre avec les raccourcis.",
+        );
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(340.0);
+                card().show(ui, |ui| self.profile_list(ui));
+            });
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.profile_details(ui);
+                });
+            });
+        });
+    }
+
+    fn profile_list(&mut self, ui: &mut Ui) {
+        title(ui, "Mes profils");
+        ui.add_space(4.0);
+        let mut select = None;
+        for (i, p) in self.cfg.profiles.iter().enumerate() {
+            let active = i == self.cfg.active;
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+            let painter = ui.painter();
+            let fill = if active {
+                BG3
+            } else if resp.hovered() {
+                BG2
+            } else {
+                Color32::from_rgb(22, 25, 32)
+            };
+            painter.rect_filled(rect, CornerRadius::same(8), fill);
+            if active {
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, ACCENT_DIM),
+                    StrokeKind::Inside,
+                );
+            }
+            painter.text(
+                pos2(rect.left() + 14.0, rect.center().y - 8.0),
+                Align2::LEFT_CENTER,
+                &p.name,
+                FontId::new(14.5, bold()),
+                Color32::WHITE,
+            );
+            let animated = render::has_animation(&p.layers);
+            painter.text(
+                pos2(rect.left() + 14.0, rect.center().y + 10.0),
+                Align2::LEFT_CENTER,
+                format!(
+                    "{} calque(s){}",
+                    p.layers.len(),
+                    if animated { " · animé" } else { "" }
+                ),
+                FontId::proportional(12.0),
+                DIM,
+            );
+            if active {
+                painter.text(
+                    pos2(rect.right() - 14.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "ACTIF",
+                    FontId::new(11.5, bold()),
+                    ACCENT,
+                );
+            }
+            if resp.clicked() {
+                select = Some(i);
+            }
+            ui.add_space(3.0);
+        }
+        if let Some(i) = select {
+            self.set_active(i);
+        }
+
+        ui.add_space(8.0);
+        let n = self.cfg.profiles.len();
+        let a = self.cfg.active;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("+ Nouveau").clicked() {
+                self.cfg.profiles.push(Profile {
+                    name: format!("Profil {}", n + 1),
+                    ..Default::default()
+                });
+                self.set_active(n);
+            }
+            if ui.button("⧉ Dupliquer").clicked() {
+                let mut copy = self.cfg.profile().clone();
+                copy.name = format!("{} (copie)", copy.name);
+                self.cfg.profiles.insert(a + 1, copy);
+                self.set_active(a + 1);
+            }
+            if ui
+                .add_enabled(a > 0, Button::new("⬆"))
+                .on_hover_text("Monter")
+                .clicked()
+            {
+                self.cfg.profiles.swap(a, a - 1);
+                self.cfg.active = a - 1;
+            }
+            if ui
+                .add_enabled(a + 1 < n, Button::new("⬇"))
+                .on_hover_text("Descendre")
+                .clicked()
+            {
+                self.cfg.profiles.swap(a, a + 1);
+                self.cfg.active = a + 1;
+            }
+            if ui
+                .add_enabled(
+                    n > 1,
+                    Button::new(RichText::new("🗑 Supprimer").color(DANGER)),
+                )
+                .clicked()
+            {
+                self.confirm_delete = true;
+            }
+        });
+        if self.confirm_delete && n > 1 {
+            ui.add_space(6.0);
+            let name = self.cfg.profile().name.clone();
+            ui.label(RichText::new(format!("Supprimer « {name} » ?")).color(WARN));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new("Oui, supprimer").color(DANGER))
+                    .clicked()
+                {
+                    self.cfg.profiles.remove(a);
+                    self.set_active(a.min(self.cfg.profiles.len() - 1));
+                    self.animator.reset();
+                    self.notify(format!("Profil « {name} » supprimé"), true);
+                }
+                if ui.button("Annuler").clicked() {
+                    self.confirm_delete = false;
+                }
+            });
+        }
+    }
+
+    fn profile_details(&mut self, ui: &mut Ui) {
+        title(ui, "Profil actif");
+        ui.add_space(4.0);
+        let p = self.cfg.profile_mut();
+        grid(ui, "profile_details", |ui| {
+            ui.label("Nom");
+            ui.add(TextEdit::singleline(&mut p.name).desired_width(260.0));
+            ui.end_row();
+            ui.label("Calques");
+            ui.label(p.layers.len().to_string());
+            ui.end_row();
+            ui.label("Décalage");
+            ui.label(format!("{} px, {} px", p.offset_x, p.offset_y));
+            ui.end_row();
+        });
+
+        ui.add_space(14.0);
+        title(ui, "Partager");
+        hint(
+            ui,
+            "Le code contient tout le profil : calques, couleurs, animations et image.",
+        );
+        let code = self.cfg.profile().to_code();
+        ui.horizontal(|ui| {
+            if ui.button("Copier le code").clicked() {
+                ui.ctx().copy_text(code.clone());
+                self.notify("Code copié dans le presse-papiers", true);
+            }
+            if ui.button("Exporter en PNG…").clicked() {
+                self.export_png();
+            }
+        });
+        let mut shown: String = code.chars().take(400).collect();
+        if code.len() > 400 {
+            shown.push('…');
+        }
+        ui.add(
+            TextEdit::multiline(&mut shown.as_str())
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+
+        ui.add_space(14.0);
+        title(ui, "Importer un code");
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.code_input)
+                    .hint_text("MIRE1:…")
+                    .desired_width(300.0),
+            );
+            if ui.button("Importer").clicked() {
+                self.import_code();
+            }
+        });
+    }
+
+    // --- Position -------------------------------------------------------------
+
+    fn position(&mut self, ui: &mut Ui) {
+        page_header(
+            ui,
+            "Position",
+            "Le réticule est centré sur l'écran choisi. Tu peux le décaler au pixel près pour le profil actif.",
+        );
+        let monitor = win::monitor_for(&self.cfg.options.monitor);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "Écran");
+            ui.add_space(4.0);
+            let label = |i: usize, m: &win::Monitor| {
+                format!(
+                    "Écran {} — {}×{}{}",
+                    i + 1,
+                    m.width(),
+                    m.height(),
+                    if m.primary { " (principal)" } else { "" }
+                )
+            };
+            let current = if self.cfg.options.monitor.is_empty() {
+                "Écran principal (automatique)".to_string()
+            } else {
+                self.monitors
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.device == self.cfg.options.monitor)
+                    .map(|(i, m)| label(i, m))
+                    .unwrap_or_else(|| "Écran introuvable (principal utilisé)".into())
+            };
+            ui.horizontal(|ui| {
+                let mut chosen: Option<String> = None;
+                egui::ComboBox::from_id_salt("monitor")
+                    .width(320.0)
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                self.cfg.options.monitor.is_empty(),
+                                "Écran principal (automatique)",
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(String::new());
+                        }
+                        for (i, m) in self.monitors.iter().enumerate() {
+                            if ui
+                                .selectable_label(self.cfg.options.monitor == m.device, label(i, m))
+                                .clicked()
+                            {
+                                chosen = Some(m.device.clone());
+                            }
+                        }
+                    });
+                if let Some(c) = chosen {
+                    self.cfg.options.monitor = c;
+                }
+                if ui.button("Actualiser").clicked() {
+                    self.monitors = win::monitors();
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        let name = self.cfg.profile().name.clone();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, &format!("Décalage du profil « {name} »"));
+            ui.add_space(6.0);
+            let p = self.cfg.profile_mut();
+            ui.horizontal(|ui| {
+                egui::Grid::new("nudge").spacing([4.0, 4.0]).show(ui, |ui| {
+                    let b = |t: &str| Button::new(t).min_size(vec2(34.0, 30.0));
+                    ui.label("");
+                    if ui.add(b("▲")).clicked() {
+                        p.offset_y -= 1;
+                    }
+                    ui.label("");
+                    ui.end_row();
+                    if ui.add(b("◀")).clicked() {
+                        p.offset_x -= 1;
+                    }
+                    if ui.add(b("●")).on_hover_text("Recentrer").clicked() {
+                        p.offset_x = 0;
+                        p.offset_y = 0;
+                    }
+                    if ui.add(b("▶")).clicked() {
+                        p.offset_x += 1;
+                    }
+                    ui.end_row();
+                    ui.label("");
+                    if ui.add(b("▼")).clicked() {
+                        p.offset_y += 1;
+                    }
+                    ui.label("");
+                    ui.end_row();
+                });
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
+                    grid(ui, "offsets", |ui| {
+                        ui.label("Horizontal (X)");
+                        ui.add(
+                            egui::DragValue::new(&mut p.offset_x)
+                                .range(-4000..=4000)
+                                .speed(0.25)
+                                .suffix(" px"),
+                        );
+                        ui.end_row();
+                        ui.label("Vertical (Y)");
+                        ui.add(
+                            egui::DragValue::new(&mut p.offset_y)
+                                .range(-4000..=4000)
+                                .speed(0.25)
+                                .suffix(" px"),
+                        );
+                        ui.end_row();
+                    });
+                    hint(ui, "Positif : vers la droite / vers le bas. ● recentre.");
+                });
+            });
+        });
+        ui.add_space(12.0);
+
+        let (cx, cy) = monitor.center();
+        let p = self.cfg.profile();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "Bon à savoir");
+            ui.add_space(4.0);
+            let (x, y) = (cx + p.offset_x, cy + p.offset_y);
+            ui.label(format!(
+                "• Le centre du réticule est le milieu exact de l'écran ({}×{}) : entre les pixels {} et {} \
+                 horizontalement, {} et {} verticalement.",
+                monitor.width(),
+                monitor.height(),
+                x - 1,
+                x,
+                y - 1,
+                y
+            ));
+            ui.label(format!(
+                "• Un trait d'épaisseur impaire (1, 3 px…) ne peut pas être coupé en deux : il occupe la \
+                 colonne {x} / la ligne {y}. Les épaisseurs paires tombent pile au milieu."
+            ));
+            ui.label("• Mets ton jeu en « Plein écran fenêtré » (ou fenêtré sans bordure). En plein écran exclusif, Windows n'affiche aucune fenêtre par-dessus le jeu.");
+            ui.label("• Si le réticule du jeu et celui de Mire ne se superposent pas exactement, décale d'un pixel.");
+        });
+    }
+
+    // --- Options --------------------------------------------------------------
+
+    fn options(&mut self, ui: &mut Ui) {
+        page_header(
+            ui,
+            "Options",
+            "Comportement du réticule, raccourcis clavier et démarrage.",
+        );
+        let sc_out = scroll_area(self.scroll_to.map(|y| y.min(self.scroll_max))).show(ui, |ui| {
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    title(ui, "Visée (clic droit)");
+                    hint(ui, "Masque tout le réticule pendant que tu vises, par exemple avec une lunette.");
+                    ui.add_space(4.0);
+                    for m in AdsMode::ALL {
+                        ui.radio_value(&mut self.cfg.options.ads_mode, m, m.label());
+                    }
+                });
+                ui.add_space(12.0);
+
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    title(ui, "Raccourcis clavier");
+                    hint(ui, "Ils fonctionnent aussi en jeu. Choisis des combinaisons que tes jeux n'utilisent pas. Échap annule la saisie, Suppr efface.");
+                    ui.add_space(6.0);
+                    let mut start: Option<HotkeyField> = None;
+                    let mut stop = false;
+                    let mut clear: Option<HotkeyField> = None;
+                    egui::Grid::new("hotkeys")
+                        .num_columns(3)
+                        .spacing([12.0, 8.0])
+                        .min_col_width(220.0)
+                        .show(ui, |ui| {
+                            for f in HotkeyField::ALL {
+                                ui.label(f.label());
+                                let capturing = self.capture == Some(f);
+                                let current = *f.slot(&mut self.cfg.options.hotkeys);
+                                let text = if capturing {
+                                    RichText::new("Appuie sur une combinaison…").color(ACCENT)
+                                } else {
+                                    RichText::new(
+                                        current.map(|h| h.label()).unwrap_or_else(|| "Aucun".into()),
+                                    )
+                                };
+                                if ui
+                                    .add(Button::new(text).min_size(vec2(230.0, 28.0)))
+                                    .clicked()
+                                {
+                                    if capturing {
+                                        stop = true;
+                                    } else {
+                                        start = Some(f);
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(current.is_some(), Button::new("✕"))
+                                    .on_hover_text("Supprimer ce raccourci")
+                                    .clicked()
+                                {
+                                    clear = Some(f);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(f) = clear {
+                        *f.slot(&mut self.cfg.options.hotkeys) = None;
+                    }
+                    if stop {
+                        self.end_capture();
+                    }
+                    if let Some(f) = start {
+                        self.begin_capture(f);
+                    }
+                    if ui.button("Rétablir les raccourcis par défaut").clicked() {
+                        self.cfg.options.hotkeys = Hotkeys::default();
+                    }
+                });
+                ui.add_space(12.0);
+
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    title(ui, "Démarrage");
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.cfg.options.start_with_windows,
+                        "Lancer Mire au démarrage de Windows",
+                    );
+                    ui.checkbox(
+                        &mut self.cfg.options.start_minimized,
+                        "Démarrer réduit (sans ouvrir cette fenêtre, seulement l'icône près de l'horloge)",
+                    );
+                });
+                ui.add_space(12.0);
+
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    title(ui, "Fichier de configuration");
+                    ui.add_space(4.0);
+                    let path = Config::path();
+                    ui.label(RichText::new(path.display().to_string()).monospace().color(DIM));
+                    if ui.button("Ouvrir le dossier").clicked() {
+                        let _ = std::process::Command::new("explorer")
+                            .arg(format!("/select,{}", path.display()))
+                            .spawn();
+                    }
+                });
+                ui.add_space(12.0);
+
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    title(ui, "À propos de Mire");
+                    ui.add_space(4.0);
+                    ui.label("Mire dessine une fenêtre transparente par-dessus l'écran, traversée par les clics. Il ne lit pas la mémoire des jeux, ne s'injecte dans aucun processus et ne modifie aucun fichier de jeu.");
+                    ui.label(RichText::new("Les règles de chaque jeu restent les tiennes : vérifie que les overlays de réticule y sont autorisés avant de jouer en compétitif.").color(WARN));
+                });
+            });
+        self.scroll_max = (sc_out.content_size.y - sc_out.inner_rect.height()).max(0.0);
+    }
+
+    fn toast_ui(&mut self, ctx: &egui::Context) {
+        let Some((msg, ok, t)) = &self.toast else {
+            return;
+        };
+        if t.elapsed() > Duration::from_millis(2600) {
+            self.toast = None;
+            return;
+        }
+        let border = if *ok { ACCENT_DIM } else { DANGER };
+        egui::Area::new(egui::Id::unique("toast"))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -26.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(BG3)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(msg.as_str()).color(TEXT));
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rangées et cartes
+// ---------------------------------------------------------------------------
+
+/// Dessine une rangée de calque. Renvoie (clic sur la rangée, clic sur l'œil).
+fn layer_row(ui: &mut Ui, i: usize, l: &Layer, selected: bool) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+    let eye_rect =
+        Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(26.0, 26.0));
+    let eye = ui
+        .interact(eye_rect, ui.scope_id().with(("eye", i)), Sense::click())
+        .on_hover_text(if l.visible { "Masquer" } else { "Afficher" });
+    let p = ui.painter();
+    let fill = if selected {
+        BG3
+    } else if resp.hovered() {
+        BG2
+    } else {
+        Color32::from_rgb(22, 25, 32)
+    };
+    p.rect_filled(rect, CornerRadius::same(7), fill);
+    if selected {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0, ACCENT_DIM),
+            StrokeKind::Inside,
+        );
+    }
+    let c = eye_rect.center();
+    if l.visible {
+        p.circle_filled(c, 5.0, ACCENT);
+    } else {
+        p.circle_stroke(c, 5.0, Stroke::new(1.5, DIM));
+    }
+    let sw = Rect::from_center_size(pos2(rect.left() + 42.0, rect.center().y), vec2(12.0, 12.0));
+    p.rect_filled(sw, CornerRadius::same(3), c32(l.color));
+    p.rect_stroke(
+        sw,
+        CornerRadius::same(3),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Outside,
+    );
+    let text_col = if l.visible { TEXT } else { DIM };
+    p.text(
+        pos2(rect.left() + 58.0, rect.center().y - 8.0),
+        Align2::LEFT_CENTER,
+        l.display_name(),
+        FontId::proportional(14.0),
+        text_col,
+    );
+    let mut sub = l.kind.label().to_string();
+    if l.anim.effect != Effect::None {
+        sub.push_str(" · ");
+        sub.push_str(l.anim.effect.label());
+    }
+    p.text(
+        pos2(rect.left() + 58.0, rect.center().y + 9.5),
+        Align2::LEFT_CENTER,
+        sub,
+        FontId::proportional(11.5),
+        DIM,
+    );
+    if l.anim.effect != Effect::None {
+        p.circle_filled(pos2(rect.right() - 14.0, rect.center().y), 3.5, ACCENT);
+    }
+    (resp.clicked(), eye.clicked())
+}
+
+/// Carte d'un preset. Renvoie Some(false) pour « Appliquer », Some(true) pour « + Profil ».
+/// Raccourcit un texte avec « … » pour qu'il tienne dans `max_w` points.
+fn fit_text(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
+    let width = |t: &str| {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let t: String = chars.iter().collect::<String>().trim_end().to_string() + "…";
+        if width(&t) <= max_w {
+            return t;
+        }
+    }
+    "…".into()
+}
+
+fn preset_card(ui: &mut Ui, preset: &Preset, thumb: &Thumb, w: f32) -> Option<bool> {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 210.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), BG1);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, if resp.hovered() { ACCENT_DIM } else { LINE }),
+        StrokeKind::Inside,
+    );
+    let thumb_rect = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(w - 20.0, 120.0));
+    p.rect_filled(
+        thumb_rect,
+        CornerRadius::same(8),
+        Color32::from_rgb(24, 27, 34),
+    );
+
+    let ppp = ui.ctx().pixels_per_point();
+    let fit = 108.0 * ppp;
+    let px = thumb.size;
+    let zoom = if px * 3.0 <= fit {
+        3.0
+    } else if px * 2.0 <= fit {
+        2.0
+    } else if px <= fit {
+        1.0
+    } else {
+        fit / px
+    };
+    let sz = Vec2::splat(px * zoom / ppp);
+    let min = snap(thumb_rect.center() - sz / 2.0, ppp);
+    ui.painter_at(thumb_rect).image(
+        thumb.tex.id(),
+        Rect::from_min_size(min, sz),
+        UV,
+        Color32::WHITE,
+    );
+
+    let p = ui.painter();
+    let font = FontId::new(14.5, bold());
+    let name = fit_text(ui, preset.name, &font, w - 24.0);
+    let resp_name = p.text(
+        pos2(rect.left() + 12.0, thumb_rect.bottom() + 17.0),
+        Align2::LEFT_CENTER,
+        &name,
+        font,
+        Color32::WHITE,
+    );
+    if name != preset.name {
+        ui.interact(resp_name, ui.scope_id().with(preset.name), Sense::hover())
+            .on_hover_text(preset.name);
+    }
+    if preset.animated() {
+        let badge =
+            Rect::from_min_size(thumb_rect.right_top() + vec2(-58.0, 6.0), vec2(52.0, 18.0));
+        p.rect_filled(badge, CornerRadius::same(9), ACCENT_DIM);
+        p.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            "ANIMÉ",
+            FontId::new(10.5, bold()),
+            ACCENT,
+        );
+    }
+
+    let inner = w - 26.0;
+    let w1 = (inner * 0.53).round();
+    let b1 = Rect::from_min_size(
+        pos2(rect.left() + 10.0, rect.bottom() - 40.0),
+        vec2(w1, 30.0),
+    );
+    let b2 = Rect::from_min_size(
+        pos2(rect.left() + 16.0 + w1, rect.bottom() - 40.0),
+        vec2(inner - w1, 30.0),
+    );
+    // Sous-zone dédiée : placer les boutons ne doit pas déplacer le curseur de la grille.
+    let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(preset.name));
+    let mut out = None;
+    if card_ui.put(b1, Button::new("Appliquer")).clicked() {
+        out = Some(false);
+    }
+    if card_ui
+        .put(b2, Button::new("+ Profil"))
+        .on_hover_text("Créer un nouveau profil avec ce réticule")
+        .clicked()
+    {
+        out = Some(true);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Propriétés d'un calque
+// ---------------------------------------------------------------------------
+
+/// Zone défilante principale d'une page (défilement imposé pendant une capture MCP).
+fn scroll_area(scroll_to: Option<f32>) -> egui::ScrollArea {
+    let sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    match scroll_to {
+        Some(y) => sa.vertical_scroll_offset(y),
+        None => sa,
+    }
+}
+
+fn write_ui_response(r: &UiResponse) {
+    if let Ok(json) = serde_json::to_vec(r) {
+        let _ = uictl::write_atomic(&uictl::response_path(), &json);
+    }
+}
+
+fn save_capture(id: u64, img: &ColorImage) -> UiResponse {
+    let [w, h] = img.resolution();
+    let mut data = Vec::with_capacity(w * h * 4);
+    for c in img.pixels() {
+        data.extend_from_slice(&c.to_array());
+    }
+    let path = uictl::capture_path();
+    let saved = tiny_skia::IntSize::from_wh(w as u32, h as u32)
+        .and_then(|s| tiny_skia::Pixmap::from_vec(data, s))
+        .ok_or_else(|| "image vide".to_string())
+        .and_then(|pm| pm.save_png(&path).map_err(|e| e.to_string()));
+    match saved {
+        Ok(()) => UiResponse {
+            id,
+            ok: true,
+            png: path.to_string_lossy().into_owned(),
+            width: w as u32,
+            height: h as u32,
+            ..Default::default()
+        },
+        Err(e) => UiResponse {
+            id,
+            error: e,
+            ..Default::default()
+        },
+    }
+}
+
+fn section(ui: &mut Ui, title_text: &str, open: bool, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(
+        RichText::new(title_text)
+            .family(bold())
+            .size(14.5)
+            .color(Color32::WHITE),
+    )
+    .default_open(open)
+    .open(FORCE_OPEN.with(|f| f.get()).then_some(true))
+    .show(ui, |ui| {
+        ui.add_space(2.0);
+        add(ui);
+        ui.add_space(4.0);
+    });
+}
+
+fn layer_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) {
+    title(ui, "Propriétés du calque");
+    ui.add_space(4.0);
+    grid(ui, "general", |ui| {
+        ui.label("Nom");
+        ui.add(TextEdit::singleline(&mut l.name).desired_width(200.0));
+        ui.end_row();
+        ui.label("Type");
+        let before = l.kind;
+        egui::ComboBox::from_id_salt("kind")
+            .selected_text(l.kind.label())
+            .width(200.0)
+            .show_ui(ui, |ui| {
+                for k in LayerKind::ALL {
+                    ui.selectable_value(&mut l.kind, k, k.label());
+                }
+            });
+        if l.kind != before {
+            // Réglages propres au nouveau type (ex. : un cercle est lissé par défaut).
+            let d = Layer::new(l.kind);
+            l.antialias = d.antialias;
+            if l.kind == LayerKind::Image {
+                l.outline = false;
+            }
+            if l.kind == LayerKind::Circle && before != LayerKind::Circle && l.radius < 2.0 {
+                l.radius = d.radius;
+            }
+        }
+        ui.end_row();
+    });
+
+    section(ui, "Forme", true, |ui| shape_props(ui, l, notice));
+    section(ui, "Couleur et opacité", true, |ui| color_props(ui, l));
+    section(ui, "Contour", true, |ui| outline_props(ui, l));
+    section(ui, "Position et rotation", false, |ui| {
+        transform_props(ui, l)
+    });
+    section(ui, "Animation", true, |ui| anim_props(ui, l));
+}
+
+fn shape_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) {
+    match l.kind {
+        LayerKind::Cross => {
+            grid(ui, "shape", |ui| {
+                slider(ui, "Longueur", &mut l.length, 0.0..=80.0, 0.5, " px");
+                slider(ui, "Épaisseur", &mut l.thickness, 0.5..=20.0, 0.5, " px");
+                slider(ui, "Écart", &mut l.gap, -10.0..=60.0, 0.5, " px");
+                ui.label("Branches");
+                ui.horizontal(|ui| {
+                    for (i, (sym, tip)) in [
+                        ("↑", "Haut"),
+                        ("→", "Droite"),
+                        ("↓", "Bas"),
+                        ("←", "Gauche"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        ui.toggle_value(&mut l.arms[i], *sym).on_hover_text(*tip);
+                    }
+                });
+                ui.end_row();
+            });
+            hint(
+                ui,
+                "Désactive la branche du haut pour une croix en T, tourne de 45° pour un X.",
+            );
+        }
+        LayerKind::Dot => grid(ui, "shape", |ui| {
+            slider(ui, "Taille", &mut l.size, 1.0..=40.0, 0.5, " px");
+            ui.label("Forme");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut l.round, false, "Carré");
+                ui.radio_value(&mut l.round, true, "Rond");
+            });
+            ui.end_row();
+        }),
+        LayerKind::Circle => grid(ui, "shape", |ui| {
+            slider(ui, "Rayon", &mut l.radius, 1.0..=150.0, 0.5, " px");
+            slider(ui, "Épaisseur", &mut l.thickness, 0.5..=20.0, 0.5, " px");
+            ui.label("Remplissage");
+            ui.checkbox(&mut l.filled, "Disque plein");
+            ui.end_row();
+        }),
+        LayerKind::Square => grid(ui, "shape", |ui| {
+            slider(ui, "Côté", &mut l.size, 1.0..=150.0, 0.5, " px");
+            slider(ui, "Épaisseur", &mut l.thickness, 0.5..=20.0, 0.5, " px");
+            ui.label("Remplissage");
+            ui.checkbox(&mut l.filled, "Carré plein");
+            ui.end_row();
+        }),
+        LayerKind::Image => {
+            if l.image_png.is_empty() {
+                hint(
+                    ui,
+                    "Aucune image. Choisis un PNG avec transparence (256 px max, il sera réduit si besoin).",
+                );
+            } else {
+                hint(ui, &format!("Image : {}×{} px", l.image_w, l.image_h));
+            }
+            if ui.button("Choisir une image PNG…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image PNG", &["png"])
+                    .pick_file()
+                {
+                    let res = std::fs::read(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| render::import_png(&b));
+                    match res {
+                        Ok((b64, w, h)) => {
+                            l.image_png = b64;
+                            l.image_w = w;
+                            l.image_h = h;
+                            *notice = Some(("Image importée".into(), true));
+                        }
+                        Err(e) => *notice = Some((e, false)),
+                    }
+                }
+            }
+            grid(ui, "shape", |ui| {
+                slider(ui, "Échelle", &mut l.image_scale, 5.0..=400.0, 1.0, " %");
+            });
+        }
+    }
+}
+
+fn color_props(ui: &mut Ui, l: &mut Layer) {
+    if l.kind == LayerKind::Image {
+        grid(ui, "color", |ui| percent(ui, "Opacité", &mut l.opacity));
+        return;
+    }
+    grid(ui, "color", |ui| {
+        ui.label("Couleur");
+        ui.horizontal(|ui| color_button(ui, &mut l.color));
+        ui.end_row();
+        ui.label("");
+        swatches(ui, &mut l.color);
+        ui.end_row();
+        percent(ui, "Opacité", &mut l.opacity);
+    });
+}
+
+fn outline_props(ui: &mut Ui, l: &mut Layer) {
+    if l.kind == LayerKind::Image {
+        hint(ui, "Pas de contour pour les images.");
+        return;
+    }
+    ui.checkbox(&mut l.outline, "Afficher un contour");
+    ui.add_enabled_ui(l.outline, |ui| {
+        grid(ui, "outline", |ui| {
+            slider(
+                ui,
+                "Épaisseur",
+                &mut l.outline_thickness,
+                0.5..=6.0,
+                0.5,
+                " px",
+            );
+            ui.label("Couleur");
+            ui.horizontal(|ui| color_button(ui, &mut l.outline_color));
+            ui.end_row();
+            percent(ui, "Opacité", &mut l.outline_opacity);
+        });
+    });
+}
+
+fn transform_props(ui: &mut Ui, l: &mut Layer) {
+    grid(ui, "transform", |ui| {
+        slider(
+            ui,
+            "Décalage X",
+            &mut l.offset_x,
+            -200.0..=200.0,
+            0.5,
+            " px",
+        );
+        slider(
+            ui,
+            "Décalage Y",
+            &mut l.offset_y,
+            -200.0..=200.0,
+            0.5,
+            " px",
+        );
+        slider(ui, "Rotation", &mut l.rotation, -180.0..=180.0, 1.0, "°");
+        ui.label("Lissage");
+        ui.checkbox(&mut l.antialias, "Bords adoucis");
+        ui.end_row();
+    });
+    hint(
+        ui,
+        "Sans lissage, les traits restent nets au pixel près (idéal pour les croix).",
+    );
+}
+
+fn anim_props(ui: &mut Ui, l: &mut Layer) {
+    let is_cross = l.kind == LayerKind::Cross;
+    let arms_on = l.arms;
+    let a = &mut l.anim;
+    grid(ui, "anim", |ui| {
+        ui.label("Effet");
+        egui::ComboBox::from_id_salt("effect")
+            .selected_text(a.effect.label())
+            .width(200.0)
+            .show_ui(ui, |ui| {
+                for e in Effect::ALL {
+                    ui.selectable_value(&mut a.effect, e, e.label());
+                }
+            });
+        ui.end_row();
+        if a.effect != Effect::None {
+            ui.label("Déclencheur");
+            egui::ComboBox::from_id_salt("trigger")
+                .selected_text(a.trigger.label())
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    for t in Trigger::ALL {
+                        ui.selectable_value(&mut a.trigger, t, t.label());
+                    }
+                });
+            ui.end_row();
+        }
+    });
+    hint(ui, a.effect.help());
+    if a.effect == Effect::None {
+        return;
+    }
+    if a.effect.needs_hold() && a.trigger == Trigger::Always {
+        ui.label(
+            RichText::new("Choisis un déclencheur au clic pour cet effet.")
+                .size(12.5)
+                .color(WARN),
+        );
+    }
+    let always = a.trigger == Trigger::Always;
+    ui.add_space(4.0);
+
+    // Écartement branche par branche (croix uniquement).
+    let per_arm = a.effect == Effect::Spread && is_cross && a.per_arm;
+    if a.effect == Effect::Spread && is_cross {
+        let was = a.per_arm;
+        ui.checkbox(&mut a.per_arm, "Régler chaque branche séparément");
+        if a.per_arm && !was && a.arm_gap == [6.0; 4] && a.arm_length == [0.0; 4] {
+            a.arm_gap = [a.amount; 4];
+        }
+        if a.per_arm {
+            egui::Grid::new("arm_anim")
+                .num_columns(3)
+                .min_col_width(80.0)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("");
+                    ui.label(RichText::new("+ Écart").color(DIM));
+                    ui.label(RichText::new("+ Longueur").color(DIM));
+                    ui.end_row();
+                    for i in 0..4 {
+                        let name = format!("{} {}", ["↑", "→", "↓", "←"][i], ARM_NAMES[i]);
+                        let col = if arms_on[i] { TEXT } else { DIM };
+                        ui.label(RichText::new(name).color(col));
+                        ui.add(
+                            egui::DragValue::new(&mut a.arm_gap[i])
+                                .range(-40.0..=80.0)
+                                .speed(0.25)
+                                .fixed_decimals(1)
+                                .suffix(" px"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut a.arm_length[i])
+                                .range(-40.0..=80.0)
+                                .speed(0.25)
+                                .fixed_decimals(1)
+                                .suffix(" px"),
+                        );
+                        ui.end_row();
+                    }
+                });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Modèles").color(DIM));
+                if ui.small_button("Uniforme").clicked() {
+                    a.arm_gap = [6.0; 4];
+                    a.arm_length = [0.0; 4];
+                }
+                if ui
+                    .small_button("Barre haute")
+                    .on_hover_text("Seule la branche du haut monte")
+                    .clicked()
+                {
+                    a.arm_gap = [10.0, 0.0, 0.0, 0.0];
+                    a.arm_length = [0.0; 4];
+                }
+                if ui
+                    .small_button("Haut + bas")
+                    .on_hover_text("La barre du haut monte, celle du bas descend")
+                    .clicked()
+                {
+                    a.arm_gap = [10.0, 0.0, 7.0, 0.0];
+                    a.arm_length = [0.0; 4];
+                }
+                if ui
+                    .small_button("Colonne")
+                    .on_hover_text("Les barres du haut et du bas montent ensemble")
+                    .clicked()
+                {
+                    a.arm_gap = [9.0, 0.0, -9.0, 0.0];
+                    a.arm_length = [0.0; 4];
+                }
+                if ui.small_button("Recul vertical").clicked() {
+                    a.arm_gap = [12.0, 3.0, 0.0, 3.0];
+                    a.arm_length = [4.0, 0.0, 0.0, 0.0];
+                }
+                if ui.small_button("Horizontal").clicked() {
+                    a.arm_gap = [0.0, 8.0, 0.0, 8.0];
+                    a.arm_length = [0.0; 4];
+                }
+            });
+            hint(
+                ui,
+                "Valeurs atteintes à pleine intensité. Glisse sur une valeur ou double-clique pour la saisir.",
+            );
+            ui.add_space(4.0);
+        }
+    }
+
+    grid(ui, "anim_params", |ui| {
+        match a.effect {
+            Effect::Spread if per_arm => {}
+            Effect::Spread => slider(ui, "Écartement", &mut a.amount, -20.0..=60.0, 0.5, " px"),
+            Effect::Move => {
+                slider(ui, "Vers X", &mut a.move_x, -150.0..=150.0, 0.5, " px");
+                slider(ui, "Vers Y", &mut a.move_y, -150.0..=150.0, 0.5, " px");
+            }
+            Effect::Pulse => slider(ui, "Amplitude", &mut a.amount, -90.0..=300.0, 1.0, " %"),
+            Effect::Rotate => slider(ui, "Vitesse", &mut a.amount, -1080.0..=1080.0, 5.0, " °/s"),
+            Effect::Blink => slider(
+                ui,
+                "Période",
+                &mut a.duration_ms,
+                60.0..=3000.0,
+                10.0,
+                " ms",
+            ),
+            Effect::Rainbow => slider(
+                ui,
+                "Durée du cycle",
+                &mut a.duration_ms,
+                200.0..=20000.0,
+                50.0,
+                " ms",
+            ),
+            Effect::Appear | Effect::Disappear | Effect::None => {}
+        }
+        let timed = !matches!(a.effect, Effect::Blink | Effect::Rainbow)
+            && !(always && a.effect == Effect::Rotate);
+        if timed {
+            let (l1, l2) = if always {
+                ("Aller", "Retour")
+            } else {
+                ("Montée", "Retour")
+            };
+            slider(ui, l1, &mut a.duration_ms, 0.0..=3000.0, 10.0, " ms");
+            slider(ui, l2, &mut a.return_ms, 0.0..=3000.0, 10.0, " ms");
+        }
+    });
+    if !always {
+        hint(
+            ui,
+            "Montée : temps pour atteindre l'effet complet en maintenant le clic. Retour : temps pour revenir une fois relâché.",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boucle egui
+// ---------------------------------------------------------------------------
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.sync_external();
+        self.poll_host(&ctx);
+        self.poll_ui_request(&ctx);
+        self.handle_capture(&ctx);
+
+        egui::Panel::top("top")
+            .exact_size(58.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG1)
+                    .inner_margin(Margin::symmetric(18, 0)),
+            )
+            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::left("nav")
+            .exact_size(200.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG1)
+                    .inner_margin(Margin::symmetric(12, 14)),
+            )
+            .show(ui, |ui| self.nav(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG0).inner_margin(Margin::same(18)))
+            .show(ui, |ui| match self.page {
+                Page::Editor => self.editor(ui),
+                Page::Library => self.library(ui),
+                Page::Profiles => self.profiles(ui),
+                Page::Position => self.position(ui),
+                Page::Options => self.options(ui),
+            });
+
+        self.toast_ui(&ctx);
+        self.autosave(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.capture.is_some() {
+            win::post_host(win::WM_MIRE_SUSPEND_HOTKEYS, 0);
+        }
+        if self.cfg != self.saved {
+            self.cfg.sanitize();
+            if self.cfg.save().is_ok() {
+                win::post_host(win::WM_MIRE_RELOAD, 0);
+            }
+        }
+    }
+}
