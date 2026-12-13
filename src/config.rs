@@ -346,6 +346,9 @@ pub struct Profile {
     /// Décalage du réticule par rapport au centre de l'écran (pixels physiques).
     pub offset_x: i32,
     pub offset_y: i32,
+    /// Jeux associés (morceaux de titre de fenêtre) : le profil s'active tout seul
+    /// quand l'une de ces fenêtres passe au premier plan.
+    pub games: Vec<String>,
 }
 
 impl Default for Profile {
@@ -355,6 +358,7 @@ impl Default for Profile {
             layers: crate::presets::default_layers(),
             offset_x: 0,
             offset_y: 0,
+            games: Vec::new(),
         }
     }
 }
@@ -408,17 +412,29 @@ pub enum AdsMode {
     Off,
     Hold,
     Toggle,
+    /// Afficher un autre profil tant que le clic droit est maintenu.
+    Swap,
 }
 
 impl AdsMode {
-    pub const ALL: [AdsMode; 3] = [AdsMode::Off, AdsMode::Hold, AdsMode::Toggle];
+    pub const ALL: [AdsMode; 4] = [AdsMode::Off, AdsMode::Hold, AdsMode::Toggle, AdsMode::Swap];
     pub fn label(self) -> &'static str {
         match self {
             AdsMode::Off => "Désactivé",
             AdsMode::Hold => "Masquer tant que le clic droit est maintenu",
             AdsMode::Toggle => "Masquer / afficher à chaque clic droit",
+            AdsMode::Swap => "Afficher un autre profil tant que le clic droit est maintenu",
         }
     }
+}
+
+/// Une touche d'arme (1, 2, 3…) et le profil qu'elle active.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct WeaponKey {
+    pub vk: u32,
+    /// Nom du profil activé.
+    pub profile: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -527,6 +543,15 @@ pub struct Options {
     pub game_only: bool,
     /// Morceaux de titre de fenêtre qui identifient le jeu (sans tenir compte des majuscules).
     pub game_titles: Vec<String>,
+    /// Profil affiché pendant la visée (mode `AdsMode::Swap`), par son nom.
+    pub ads_profile: String,
+    /// Changer de profil avec les touches d'arme, quand le jeu est au premier plan.
+    pub weapon_keys_on: bool,
+    pub weapon_keys: Vec<WeaponKey>,
+    /// Demander à GitHub s'il existe une nouvelle version à l'ouverture des réglages.
+    pub check_updates: bool,
+    /// Image de fond de l'aperçu (capture d'écran d'un jeu), fond n° 4.
+    pub preview_image: String,
 }
 
 impl Default for Options {
@@ -542,6 +567,11 @@ impl Default for Options {
             preview_zoom: 4.0,
             game_only: false,
             game_titles: vec!["VALORANT".into()],
+            ads_profile: String::new(),
+            weapon_keys_on: false,
+            weapon_keys: Vec::new(),
+            check_updates: true,
+            preview_image: String::new(),
         }
     }
 }
@@ -667,6 +697,40 @@ impl Config {
         }
     }
 
+    pub fn profile_index(&self, name: &str) -> Option<usize> {
+        self.profiles.iter().position(|p| p.name == name)
+    }
+
+    /// Profil associé à une fenêtre, d'après les jeux de chaque profil.
+    pub fn profile_for_window(&self, title: &str) -> Option<usize> {
+        if title.is_empty() {
+            return None;
+        }
+        self.profiles
+            .iter()
+            .position(|p| crate::win::title_matches(title, &p.games))
+    }
+
+    /// La fenêtre est-elle celle d'un jeu (fenêtres de jeu des options ou jeux des profils) ?
+    pub fn is_game_window(&self, title: &str) -> bool {
+        !title.is_empty()
+            && (crate::win::title_matches(title, &self.options.game_titles)
+                || self.profile_for_window(title).is_some())
+    }
+
+    /// Suit le renommage d'un profil dans les options qui le désignent par son nom.
+    pub fn rename_profile_refs(&mut self, old: &str, new: &str) {
+        let o = &mut self.options;
+        if o.ads_profile == old {
+            o.ads_profile = new.to_string();
+        }
+        for k in &mut o.weapon_keys {
+            if k.profile == old {
+                k.profile = new.to_string();
+            }
+        }
+    }
+
     pub fn profile(&self) -> &Profile {
         &self.profiles[self.active.min(self.profiles.len() - 1)]
     }
@@ -674,5 +738,65 @@ impl Config {
     pub fn profile_mut(&mut self) -> &mut Profile {
         let i = self.active.min(self.profiles.len() - 1);
         &mut self.profiles[i]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        let mut c = Config::default();
+        c.options.game_titles = vec!["VALORANT".into()];
+        c.profiles.push(Profile {
+            name: "CS".into(),
+            games: vec!["Counter-Strike".into()],
+            ..Default::default()
+        });
+        c
+    }
+
+    #[test]
+    fn windows_are_matched_to_games_and_profiles() {
+        let c = cfg();
+        assert_eq!(c.profile_for_window("Counter-Strike 2"), Some(1));
+        assert_eq!(c.profile_for_window("VALORANT  "), None);
+        assert_eq!(c.profile_for_window(""), None);
+        assert!(c.is_game_window("VALORANT  "));
+        assert!(c.is_game_window("counter-strike 2"));
+        assert!(!c.is_game_window("Discord"));
+        assert!(!c.is_game_window(""));
+    }
+
+    #[test]
+    fn renaming_a_profile_keeps_its_references() {
+        let mut c = cfg();
+        c.options.ads_profile = "CS".into();
+        c.options.weapon_keys = vec![
+            WeaponKey {
+                vk: 0x31,
+                profile: "CS".into(),
+            },
+            WeaponKey {
+                vk: 0x32,
+                profile: "Défaut".into(),
+            },
+        ];
+        c.rename_profile_refs("CS", "Counter");
+        assert_eq!(c.options.ads_profile, "Counter");
+        assert_eq!(c.options.weapon_keys[0].profile, "Counter");
+        assert_eq!(c.options.weapon_keys[1].profile, "Défaut");
+    }
+
+    #[test]
+    fn old_config_files_still_load() {
+        // Fichier de la version 1.1 : sans les nouveaux champs.
+        let old =
+            r#"{"profiles":[{"name":"A","layers":[]}],"active":0,"options":{"ads_mode":"Hold"}}"#;
+        let c: Config = serde_json::from_str(old).unwrap();
+        assert!(c.profiles[0].games.is_empty());
+        assert!(c.options.check_updates);
+        assert!(!c.options.weapon_keys_on);
+        assert_eq!(c.options.ads_mode, AdsMode::Hold);
     }
 }

@@ -5,7 +5,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Registry::*;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -42,6 +42,32 @@ pub fn find_host() -> HWND {
     unsafe { FindWindowW(class.as_ptr(), null()) }
 }
 
+/// Attend (10 s au plus) que l'instance précédente (overlay et réglages) soit fermée.
+pub fn wait_for_previous_instance() {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let names = [wide("Local\\MireOverlay"), wide("Local\\MireSettings")];
+    let exists = |name: &Vec<u16>| unsafe {
+        let mutex = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        if mutex.is_null() {
+            false
+        } else {
+            CloseHandle(mutex);
+            true
+        }
+    };
+    for _ in 0..100 {
+        if !host_running() && !names.iter().any(exists) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Demande à l'overlay de se fermer (il ferme aussi les réglages).
+pub fn quit_overlay() -> bool {
+    post_host(WM_CLOSE, 0)
+}
+
 pub fn host_running() -> bool {
     !find_host().is_null()
 }
@@ -69,7 +95,11 @@ pub fn send_config_to_host(cfg: &crate::config::Config, save: bool) -> bool {
         return false;
     };
     let cds = COPYDATASTRUCT {
-        dwData: if save { COPYDATA_SAVE } else { COPYDATA_PREVIEW },
+        dwData: if save {
+            COPYDATA_SAVE
+        } else {
+            COPYDATA_PREVIEW
+        },
         cbData: json.len() as u32,
         lpData: json.as_ptr() as *mut core::ffi::c_void,
     };

@@ -7,7 +7,7 @@ use crate::config::*;
 use crate::presets::{self, Preset};
 use crate::render::{self, Animator, ImageCache, Input};
 use crate::uictl::{self, UiRequest, UiResponse};
-use crate::{icon, win};
+use crate::{icon, update, valorant, win};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, ColorImage, CornerRadius, FontFamily, FontId, Key,
     KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -16,8 +16,8 @@ use eframe::egui::{
 use std::cell::Cell;
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 // ---------------------------------------------------------------------------
@@ -434,6 +434,48 @@ impl HotkeyField {
     }
 }
 
+/// Où en est la recherche de mise à jour (partagé avec le fil qui interroge GitHub).
+#[derive(Clone, Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(update::Release),
+    Installing(String),
+    Done,
+    Failed(String),
+}
+
+/// Image de fond de l'aperçu (capture d'écran d'un jeu).
+struct BgImage {
+    path: String,
+    tex: Result<TextureHandle, String>,
+    /// Taille d'origine en pixels de l'écran.
+    size: Vec2,
+}
+
+fn load_bg_image(path: &str) -> Result<ColorImage, String> {
+    let img = image::open(path).map_err(|e| format!("image illisible ({e})"))?;
+    // Au-delà, la carte graphique peut refuser la texture : on réduit (la taille
+    // d'affichage reste celle d'origine).
+    let img = if img.width().max(img.height()) > 4096 {
+        img.resize(4096, 4096, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
+}
+
+/// Ouvre une adresse dans le navigateur par défaut.
+fn open_url(url: &str) {
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+}
+
 struct Thumb {
     tex: TextureHandle,
     /// Taille du canevas (animations comprises).
@@ -490,6 +532,12 @@ pub struct App {
     hover_tex: Option<TextureHandle>,
     /// Saisie d'un titre de fenêtre pour le mode « jeu seulement ».
     new_title: String,
+    /// Saisie d'un jeu associé au profil actif.
+    new_game: String,
+    /// Touche d'arme en cours de saisie (index dans la liste).
+    weapon_capture: Option<usize>,
+    update: Arc<Mutex<UpdateState>>,
+    bg: Option<BgImage>,
 }
 
 /// Capture de la fenêtre demandée par le serveur MCP.
@@ -578,7 +626,8 @@ impl App {
             TextureOptions::LINEAR,
         );
 
-        Self {
+        let check = cfg.options.check_updates;
+        let app = Self {
             saved: cfg.clone(),
             pushed: cfg.clone(),
             hist_base: cfg.clone(),
@@ -617,7 +666,116 @@ impl App {
             hover_last: Instant::now(),
             hover_tex: None,
             new_title: String::new(),
+            new_game: String::new(),
+            weapon_capture: None,
+            update: Arc::new(Mutex::new(UpdateState::Idle)),
+            bg: None,
+        };
+        if check {
+            app.check_updates(&cc.egui_ctx);
         }
+        app
+    }
+
+    // --- Mises à jour -----------------------------------------------------------
+
+    fn update_state(&self) -> UpdateState {
+        self.update.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn set_update(st: &Mutex<UpdateState>, v: UpdateState) {
+        if let Ok(mut s) = st.lock() {
+            *s = v;
+        }
+    }
+
+    fn check_updates(&self, ctx: &egui::Context) {
+        if matches!(
+            self.update_state(),
+            UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Done
+        ) {
+            return;
+        }
+        let st = self.update.clone();
+        Self::set_update(&st, UpdateState::Checking);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = match update::latest() {
+                Ok(rel) if update::is_newer(&rel.version, update::current_version()) => {
+                    UpdateState::Available(rel)
+                }
+                Ok(_) => UpdateState::UpToDate,
+                Err(e) => UpdateState::Failed(e),
+            };
+            Self::set_update(&st, r);
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_update(&self, rel: update::Release, ctx: &egui::Context) {
+        let st = self.update.clone();
+        Self::set_update(&st, UpdateState::Installing(rel.version.clone()));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| {
+                    update::install(&rel, &exe)?;
+                    // La nouvelle version attend la fermeture de celle-ci avant de démarrer.
+                    std::process::Command::new(&exe)
+                        .arg("--after-update")
+                        .spawn()
+                        .map_err(|e| format!("relance impossible ({e})"))?;
+                    Ok(())
+                });
+            match r {
+                Ok(()) => {
+                    Self::set_update(&st, UpdateState::Done);
+                    win::quit_overlay();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(e) => Self::set_update(&st, UpdateState::Failed(e)),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    // --- Image de fond de l'aperçu ---------------------------------------------
+
+    fn pick_bg_image(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Image de fond de l'aperçu")
+            .add_filter("Images", &["png", "jpg", "jpeg"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.cfg.options.preview_image = path.display().to_string();
+            self.cfg.options.preview_bg = 4;
+        }
+    }
+
+    /// Texture de l'image de fond (chargée au premier usage) et sa taille d'origine.
+    fn bg_texture(&mut self, ctx: &egui::Context) -> Option<(Result<TextureHandle, String>, Vec2)> {
+        let path = self.cfg.options.preview_image.clone();
+        if path.is_empty() {
+            return None;
+        }
+        if self.bg.as_ref().is_none_or(|b| b.path != path) {
+            let (tex, size) = match load_bg_image(&path) {
+                Ok(img) => {
+                    let size = match image::image_dimensions(&path) {
+                        Ok((w, h)) => vec2(w as f32, h as f32),
+                        Err(_) => vec2(img.width() as f32, img.height() as f32),
+                    };
+                    (
+                        Ok(ctx.load_texture("preview-bg", img, TextureOptions::NEAREST)),
+                        size,
+                    )
+                }
+                Err(e) => (Err(e), Vec2::ZERO),
+            };
+            self.bg = Some(BgImage { path, tex, size });
+        }
+        self.bg.as_ref().map(|b| (b.tex.clone(), b.size))
     }
 
     fn notify(&mut self, msg: impl Into<String>, ok: bool) {
@@ -885,6 +1043,25 @@ impl App {
     }
 
     fn handle_capture(&mut self, ctx: &egui::Context) {
+        if let Some(i) = self.weapon_capture {
+            for ev in ctx.input(|i| i.events.clone()) {
+                if let egui::Event::Key {
+                    key, pressed: true, ..
+                } = ev
+                {
+                    if key != Key::Escape {
+                        if let (Some(vk), Some(k)) =
+                            (key_to_vk(key), self.cfg.options.weapon_keys.get_mut(i))
+                        {
+                            k.vk = vk;
+                        }
+                    }
+                    self.weapon_capture = None;
+                    return;
+                }
+            }
+            return;
+        }
         let Some(field) = self.capture else { return };
         let events = ctx.input(|i| i.events.clone());
         for ev in events {
@@ -932,7 +1109,9 @@ impl App {
                 self.code_input.clear();
                 if valorant {
                     self.notify(
-                        format!("Profil « {name} » créé depuis le code Valorant (réticule au repos)"),
+                        format!(
+                            "Profil « {name} » créé depuis le code Valorant (réticule au repos)"
+                        ),
                         true,
                     );
                 } else {
@@ -996,7 +1175,8 @@ impl App {
         match &mut self.hover_tex {
             Some(t) => t.set(img, TextureOptions::NEAREST),
             None => {
-                self.hover_tex = Some(ctx.load_texture("preset-hover", img, TextureOptions::NEAREST))
+                self.hover_tex =
+                    Some(ctx.load_texture("preset-hover", img, TextureOptions::NEAREST))
             }
         }
         ctx.request_repaint();
@@ -1155,6 +1335,23 @@ impl App {
                     .size(11.5)
                     .color(DIM),
             );
+            if let UpdateState::Available(rel) = self.update_state() {
+                if ui
+                    .add(
+                        Button::new(
+                            RichText::new(format!("⬆ Version {} disponible", rel.version))
+                                .size(11.5)
+                                .color(ACCENT),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Voir dans Options › Mises à jour")
+                    .clicked()
+                {
+                    self.page = Page::Options;
+                    self.scroll_to = Some(f32::MAX);
+                }
+            }
             if let Some(h) = self.cfg.options.hotkeys.toggle {
                 ui.label(
                     RichText::new(format!("{} : afficher / masquer", h.label()))
@@ -1266,11 +1463,8 @@ impl App {
                         } else {
                             resp.rect.bottom() + 1.5
                         };
-                        ui.painter().hline(
-                            resp.rect.x_range(),
-                            y,
-                            Stroke::new(2.0, ACCENT),
-                        );
+                        ui.painter()
+                            .hline(resp.rect.x_range(), y, Stroke::new(2.0, ACCENT));
                     }
                     if let Some(src) = resp.dnd_release_payload::<usize>() {
                         moved = Some((*src, if above { row } else { row + 1 }));
@@ -1378,6 +1572,25 @@ impl App {
                     self.cfg.options.preview_bg = i as u8;
                 }
             }
+            let on = self.cfg.options.preview_bg == 4;
+            let label = if self.cfg.options.preview_image.is_empty() || on {
+                "Image…"
+            } else {
+                "Image"
+            };
+            if ui
+                .selectable_label(on, label)
+                .on_hover_text(
+                    "Une capture d'écran de ton jeu derrière le réticule, à la même échelle",
+                )
+                .clicked()
+            {
+                if on || self.cfg.options.preview_image.is_empty() {
+                    self.pick_bg_image();
+                } else {
+                    self.cfg.options.preview_bg = 4;
+                }
+            }
         });
         ui.add_space(4.0);
 
@@ -1389,6 +1602,31 @@ impl App {
         let bg = self.cfg.options.preview_bg;
         let painter = ui.painter_at(rect);
         paint_background(&painter, rect, bg);
+        let bg_image = if bg == 4 { self.bg_texture(&ctx) } else { None };
+        let offset = {
+            let p = self.cfg.profile();
+            vec2(p.offset_x as f32, p.offset_y as f32)
+        };
+        // Le milieu de la capture est le milieu de l'écran, là où le jeu met son réticule.
+        let paint_image = |painter: &egui::Painter, area: Rect, scale: f32| match &bg_image {
+            Some((Ok(tex), size)) => {
+                let r = Rect::from_center_size(area.center() - offset * scale, *size * scale);
+                painter.image(tex.id(), r, UV, Color32::WHITE);
+            }
+            Some((Err(e), _)) => {
+                painter.text(
+                    area.center_top() + vec2(0.0, 16.0),
+                    Align2::CENTER_TOP,
+                    e,
+                    FontId::proportional(12.0),
+                    WARN,
+                );
+            }
+            None => {}
+        };
+        let ppp0 = ctx.pixels_per_point();
+        let zoom0 = self.cfg.options.preview_zoom.round().max(1.0);
+        paint_image(&painter, rect, zoom0 / ppp0);
 
         // Clic gauche / droit maintenu sur l'aperçu = déclencheurs des animations.
         let (pd, sd) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down()));
@@ -1439,6 +1677,7 @@ impl App {
             Rect::from_min_size(rect.right_bottom() - vec2(132.0, 132.0), vec2(120.0, 120.0));
         let ip = ui.painter_at(inset);
         paint_background(&ip, inset, bg);
+        paint_image(&ip, inset, 1.0 / ppp);
         let s1 = vec2(w, h) / ppp;
         let m1 = snap(inset.center() - s1 / 2.0, ppp);
         ip.image(tex.id(), Rect::from_min_size(m1, s1), UV, Color32::WHITE);
@@ -1448,7 +1687,21 @@ impl App {
             Stroke::new(1.0, LINE),
             StrokeKind::Inside,
         );
-        let label_col = if bg == 1 { BG3 } else { DIM };
+        let label_col = match bg {
+            1 => BG3,
+            3 | 4 => Color32::WHITE,
+            _ => DIM,
+        };
+        if bg >= 3 {
+            // Ombre pour rester lisible sur une capture d'écran.
+            ip.text(
+                inset.left_top() + vec2(8.0, 6.0),
+                Align2::LEFT_TOP,
+                "Taille réelle",
+                FontId::proportional(11.0),
+                Color32::BLACK,
+            );
+        }
         ip.text(
             inset.left_top() + vec2(7.0, 5.0),
             Align2::LEFT_TOP,
@@ -1601,7 +1854,7 @@ impl App {
         page_header(
             ui,
             "Profils",
-            "Un profil regroupe un réticule et sa position. Crée-en un par jeu et passe de l'un à l'autre avec les raccourcis.",
+            "Un profil regroupe un réticule et sa position. Passe de l'un à l'autre avec les raccourcis, ou laisse Mire choisir selon le jeu ouvert.",
         );
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -1747,6 +2000,7 @@ impl App {
     fn profile_details(&mut self, ui: &mut Ui) {
         title(ui, "Profil actif");
         ui.add_space(4.0);
+        let old_name = self.cfg.profile().name.clone();
         let p = self.cfg.profile_mut();
         grid(ui, "profile_details", |ui| {
             ui.label("Nom");
@@ -1759,6 +2013,67 @@ impl App {
             ui.label(format!("{} px, {} px", p.offset_x, p.offset_y));
             ui.end_row();
         });
+        let new_name = self.cfg.profile().name.clone();
+        if new_name != old_name {
+            // La visée et les touches d'arme désignent les profils par leur nom.
+            self.cfg.rename_profile_refs(&old_name, &new_name);
+        }
+
+        ui.add_space(14.0);
+        title(ui, "Jeux associés");
+        hint(
+            ui,
+            "Quand une de ces fenêtres passe au premier plan, Mire active ce profil tout seul. \
+             Exemple : VALORANT pour ce profil, Counter-Strike 2 pour un autre.",
+        );
+        ui.add_space(2.0);
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, t) in self.cfg.profile().games.iter().enumerate() {
+                if ui
+                    .button(format!("{t}  ✕"))
+                    .on_hover_text("Retirer")
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+            }
+            if self.cfg.profile().games.is_empty() {
+                ui.label(RichText::new("Aucun : ce profil ne s'active pas tout seul.").color(DIM));
+            }
+        });
+        if let Some(i) = remove {
+            self.cfg.profile_mut().games.remove(i);
+        }
+        let mut add = None;
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.new_game)
+                    .hint_text("ex. VALORANT")
+                    .desired_width(200.0),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("Ajouter").clicked() || enter {
+                add = Some(self.new_game.trim().to_string());
+                self.new_game.clear();
+            }
+            egui::ComboBox::from_id_salt("profile_game_window")
+                .selected_text("Choisir une fenêtre ouverte…")
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for t in win::open_window_titles() {
+                        if ui.selectable_label(false, &t).clicked() {
+                            add = Some(t);
+                        }
+                    }
+                });
+        });
+        if let Some(t) = add.filter(|t| !t.is_empty()) {
+            let games = &mut self.cfg.profile_mut().games;
+            if !games.contains(&t) {
+                games.push(t);
+            }
+        }
 
         ui.add_space(14.0);
         title(ui, "Partager");
@@ -1771,6 +2086,26 @@ impl App {
             if ui.button("Copier le code").clicked() {
                 ui.ctx().copy_text(code.clone());
                 self.notify("Code copié dans le presse-papiers", true);
+            }
+            if ui
+                .button("Copier en code Valorant")
+                .on_hover_text(
+                    "À coller dans Valorant : Paramètres › Réticule › Importer le profil",
+                )
+                .clicked()
+            {
+                match valorant::export(self.cfg.profile()) {
+                    Ok((code, notes)) => {
+                        ui.ctx().copy_text(code);
+                        let mut msg = String::from("Code Valorant copié.");
+                        for n in notes {
+                            msg.push(' ');
+                            msg.push_str(&n);
+                        }
+                        self.notify(msg, true);
+                    }
+                    Err(e) => self.notify(format!("Pas exportable vers Valorant : {e}"), false),
+                }
             }
             if ui.button("Exporter en PNG…").clicked() {
                 self.export_png();
@@ -1792,7 +2127,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.code_input)
-                    .hint_text("MIRE1:…")
+                    .hint_text("Code Mire (MIRE1:…) ou Valorant (0;P;…)")
                     .desired_width(300.0),
             );
             if ui.button("Importer").clicked() {
@@ -1964,12 +2299,33 @@ impl App {
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     title(ui, "Visée (clic droit)");
-                    hint(ui, "Masque tout le réticule pendant que tu vises, par exemple avec une lunette.");
+                    hint(ui, "Masque le réticule pendant que tu vises, ou affiche un autre profil (par exemple un réticule plus fin pour la lunette).");
                     ui.add_space(4.0);
                     for m in AdsMode::ALL {
                         ui.radio_value(&mut self.cfg.options.ads_mode, m, m.label());
                     }
+                    if self.cfg.options.ads_mode == AdsMode::Swap {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Profil affiché en visant");
+                            let current = self.cfg.options.ads_profile.clone();
+                            egui::ComboBox::from_id_salt("ads_profile")
+                                .selected_text(if current.is_empty() { "Choisir…" } else { current.as_str() })
+                                .width(240.0)
+                                .show_ui(ui, |ui| {
+                                    for p in &self.cfg.profiles {
+                                        ui.selectable_value(&mut self.cfg.options.ads_profile, p.name.clone(), &p.name);
+                                    }
+                                });
+                        });
+                        if self.cfg.profile_index(&self.cfg.options.ads_profile).is_none() {
+                            ui.label(RichText::new("Choisis le profil à afficher pendant la visée (crée-le d'abord dans Profils).").color(WARN));
+                        }
+                    }
                 });
+                ui.add_space(12.0);
+
+                self.weapon_card(ui);
                 ui.add_space(12.0);
 
                 self.game_only_card(ui);
@@ -2052,6 +2408,9 @@ impl App {
                 self.config_file_card(ui);
                 ui.add_space(12.0);
 
+                self.update_card(ui);
+                ui.add_space(12.0);
+
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     title(ui, "À propos de Mire");
@@ -2066,21 +2425,16 @@ impl App {
     fn game_only_card(&mut self, ui: &mut Ui) {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, "Afficher seulement en jeu");
+            title(ui, "Fenêtres de jeu");
             hint(
                 ui,
-                "Le réticule disparaît quand tu passes sur le bureau ou une autre fenêtre (Alt+Tab). \
-                 Mire lit seulement le titre de la fenêtre active, rien dans le jeu.",
+                "Morceaux du titre qui reconnaissent ton jeu. Mire lit seulement le titre de la \
+                 fenêtre active, rien dans le jeu. Les jeux associés aux profils comptent aussi.",
             );
             ui.add_space(4.0);
             let o = &mut self.cfg.options;
-            ui.checkbox(
-                &mut o.game_only,
-                "N'afficher le réticule que lorsque le jeu est au premier plan",
-            );
-            ui.add_enabled_ui(o.game_only, |ui| {
-                ui.add_space(4.0);
-                ui.label(RichText::new("Fenêtres de jeu (morceau du titre) :").color(DIM));
+            {
+                ui.add_space(2.0);
                 let mut remove = None;
                 ui.horizontal_wrapped(|ui| {
                     for (i, t) in o.game_titles.iter().enumerate() {
@@ -2093,7 +2447,7 @@ impl App {
                         }
                     }
                     if o.game_titles.is_empty() {
-                        ui.label(RichText::new("Aucune : le réticule restera masqué.").color(WARN));
+                        ui.label(RichText::new("Aucune fenêtre de jeu.").color(WARN));
                     }
                 });
                 if let Some(i) = remove {
@@ -2130,11 +2484,192 @@ impl App {
                         }
                     }
                 });
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut o.game_only,
+                    "N'afficher le réticule que lorsque le jeu est au premier plan",
+                );
                 hint(
                     ui,
-                    "Le réticule reste aussi visible au-dessus de cette fenêtre de réglages, pour voir tes changements.",
+                    "Le réticule disparaît sur le bureau ou une autre fenêtre (Alt+Tab). Il reste \
+                     visible au-dessus de cette fenêtre de réglages, pour voir tes changements.",
+                );
+            }
+        });
+    }
+
+    fn weapon_card(&mut self, ui: &mut Ui) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "Réticule par arme");
+            hint(
+                ui,
+                "Appuyer sur une touche d'arme en jeu active le profil choisi, par exemple 1 pour le \
+                 fusil et 2 pour le pistolet. Mire ne regarde que ces touches, et seulement quand la \
+                 fenêtre du jeu est au premier plan.",
+            );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.cfg.options.weapon_keys_on,
+                "Changer de profil avec les touches d'arme",
+            );
+            let names: Vec<String> = self.cfg.profiles.iter().map(|p| p.name.clone()).collect();
+            let capture = self.weapon_capture;
+            let mut remove = None;
+            let mut start = None;
+            ui.add_enabled_ui(self.cfg.options.weapon_keys_on, |ui| {
+                ui.add_space(4.0);
+                egui::Grid::new("weapon_keys")
+                    .num_columns(4)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        for (i, k) in self.cfg.options.weapon_keys.iter_mut().enumerate() {
+                            let text = if capture == Some(i) {
+                                RichText::new("Appuie sur une touche…").color(ACCENT)
+                            } else {
+                                RichText::new(format!("Touche {}", vk_name(k.vk)))
+                            };
+                            if ui
+                                .add(Button::new(text).min_size(vec2(180.0, 28.0)))
+                                .on_hover_text("Clique puis appuie sur la touche (Échap annule)")
+                                .clicked()
+                            {
+                                start = Some(i);
+                            }
+                            ui.label(RichText::new("→").color(DIM));
+                            let shown = if k.profile.is_empty() {
+                                "Choisir un profil…".to_string()
+                            } else {
+                                k.profile.clone()
+                            };
+                            egui::ComboBox::from_id_salt(("weapon_profile", i))
+                                .selected_text(shown)
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    for n in &names {
+                                        ui.selectable_value(&mut k.profile, n.clone(), n);
+                                    }
+                                });
+                            if ui.button("✕").on_hover_text("Retirer").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if ui.button("+ Ajouter une touche").clicked() {
+                    let used: Vec<u32> = self.cfg.options.weapon_keys.iter().map(|k| k.vk).collect();
+                    let vk = (0x31..=0x39).find(|v| !used.contains(v)).unwrap_or(0x31);
+                    let profile = self.cfg.profile().name.clone();
+                    self.cfg.options.weapon_keys.push(WeaponKey { vk, profile });
+                }
+                let o = &self.cfg.options;
+                let no_game = o.game_titles.iter().all(|t| t.trim().is_empty())
+                    && self.cfg.profiles.iter().all(|p| p.games.is_empty());
+                if no_game {
+                    ui.label(
+                        RichText::new("Indique d'abord ton jeu dans « Fenêtres de jeu » ci-dessous, sinon les touches ne font rien.")
+                            .color(WARN),
+                    );
+                }
+                for k in &o.weapon_keys {
+                    if !k.profile.is_empty() && self.cfg.profile_index(&k.profile).is_none() {
+                        ui.label(
+                            RichText::new(format!("Le profil « {} » n'existe plus.", k.profile)).color(WARN),
+                        );
+                    }
+                }
+                hint(
+                    ui,
+                    "Mire ne sait pas quelle arme tu tiens vraiment : changer d'arme à la molette, \
+                     ramasser une arme ou tomber à court de munitions n'est pas suivi.",
                 );
             });
+            if let Some(i) = remove {
+                self.cfg.options.weapon_keys.remove(i);
+                self.weapon_capture = None;
+            }
+            if let Some(i) = start {
+                self.weapon_capture = if capture == Some(i) { None } else { Some(i) };
+            }
+        });
+    }
+
+    fn update_card(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, "Mises à jour");
+            hint(
+                ui,
+                "Mire demande à GitHub s'il existe une nouvelle version. C'est son seul accès à \
+                 Internet, et il n'envoie rien te concernant.",
+            );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.cfg.options.check_updates,
+                "Vérifier à l'ouverture des réglages",
+            );
+            ui.add_space(4.0);
+            ui.label(format!("Version installée : {}", update::current_version()));
+            let releases = format!("https://github.com/{}/releases", update::REPO);
+            match self.update_state() {
+                UpdateState::Idle => {
+                    if ui.button("Vérifier maintenant").clicked() {
+                        self.check_updates(&ctx);
+                    }
+                }
+                UpdateState::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Recherche d'une nouvelle version…");
+                    });
+                }
+                UpdateState::UpToDate => {
+                    ui.label(RichText::new("✓ Mire est à jour.").color(ACCENT));
+                    if ui.button("Vérifier à nouveau").clicked() {
+                        self.check_updates(&ctx);
+                    }
+                }
+                UpdateState::Available(rel) => {
+                    ui.label(
+                        RichText::new(format!("Version {} disponible", rel.version))
+                            .color(ACCENT)
+                            .strong(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Installer et relancer Mire").clicked() {
+                            self.install_update(rel.clone(), &ctx);
+                        }
+                        if ui.button("Voir les nouveautés").clicked() {
+                            open_url(if rel.page.is_empty() { &releases } else { &rel.page });
+                        }
+                    });
+                    hint(
+                        ui,
+                        "Le fichier est vérifié avant de remplacer mire.exe. Tes réglages sont gardés.",
+                    );
+                }
+                UpdateState::Installing(v) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Installation de la version {v}…"));
+                    });
+                }
+                UpdateState::Done => {
+                    ui.label("Mise à jour installée, Mire redémarre…");
+                }
+                UpdateState::Failed(e) => {
+                    ui.label(RichText::new(format!("Vérification impossible : {e}")).color(WARN));
+                    ui.horizontal(|ui| {
+                        if ui.button("Réessayer").clicked() {
+                            self.check_updates(&ctx);
+                        }
+                        if ui.button("Ouvrir la page des versions").clicked() {
+                            open_url(&releases);
+                        }
+                    });
+                }
+            }
         });
     }
 
@@ -2374,12 +2909,8 @@ fn preset_card(
     };
     let sz = Vec2::splat(px * zoom / ppp);
     let min = snap(thumb_rect.center() - sz / 2.0, ppp);
-    ui.painter_at(thumb_rect).image(
-        tex.id(),
-        Rect::from_min_size(min, sz),
-        UV,
-        Color32::WHITE,
-    );
+    ui.painter_at(thumb_rect)
+        .image(tex.id(), Rect::from_min_size(min, sz), UV, Color32::WHITE);
 
     let p = ui.painter();
     let font = FontId::new(14.5, bold());

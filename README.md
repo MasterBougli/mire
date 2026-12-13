@@ -1,111 +1,196 @@
+<div align="center">
+
+<img src="docs/logo.png" width="96" alt="Logo de Mire">
+
 # Mire
 
-Réticule en overlay pour Windows, en Rust. Mire dessine une fenêtre transparente,
-toujours au premier plan et traversée par les clics. Il ne s'injecte dans aucun
-processus, n'utilise aucun hook et ne lit pas la mémoire des jeux. Les clics de souris
-arrivent par Raw Input, l'API standard de Windows.
+**Un réticule personnalisable par-dessus tous tes jeux, sur Windows.**
 
-Les règles de chaque jeu restent les tiennes : vérifie que les overlays de réticule y
-sont autorisés avant de jouer en compétitif.
+[![Dernière version](https://img.shields.io/github/v/release/MasterBougli/mire?label=version&color=34d399)](https://github.com/MasterBougli/mire/releases/latest)
+[![Vérification](https://github.com/MasterBougli/mire/actions/workflows/ci.yml/badge.svg)](https://github.com/MasterBougli/mire/actions/workflows/ci.yml)
+![Windows 10 et 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4)
+![Écrit en Rust](https://img.shields.io/badge/Rust-2024-b7410e)
 
-## Télécharger
+[**Télécharger Mire**](https://github.com/MasterBougli/mire/releases/latest) · un seul fichier, rien à installer
 
-La dernière version est dans les
-[Releases](https://github.com/MasterBougli/mire/releases/latest) : télécharge
-`mire.exe` et lance-le, il n'y a rien à installer. Mire se range près de l'horloge et
-`Ctrl + Alt + O` ouvre les réglages.
+<img src="docs/reculs.gif" width="560" alt="Réticules animés qui réagissent au clic gauche">
+
+</div>
+
+## Ce que fait Mire
+
+- **Des réticules en calques** : croix, point, cercle, carré ou image, empilés
+  comme dans un logiciel de dessin, avec contour, couleur, opacité et rotation.
+- **Des animations** : une branche qui monte quand tu tires, un cercle qui s'ouvre, une
+  couleur qui change en visant. Chaque branche de la croix peut bouger seule.
+- **Une bibliothèque** de 46 réticules prêts à l'emploi, dont 22 réticules de
+  recul. Ce sont des effets visuels pilotés par ta souris : ils ne suivent pas le recul
+  réel du jeu.
+- **Un réticule par jeu** : Mire active le bon profil dès que la fenêtre du jeu passe au
+  premier plan.
+- **Un autre réticule en visant** : tant que le clic droit est maintenu, Mire affiche un
+  second profil, par exemple un réticule plus fin pour la lunette.
+- **Un réticule par arme** : les touches 1, 2, 3… de ton choix changent de profil.
+- **Les codes Valorant** : importe un code de réticule Valorant, ou exporte le tien vers
+  Valorant.
+- **Les mises à jour** : Mire te prévient quand une nouvelle version sort et s'installe
+  en un clic.
+- **Léger** : quand rien ne bouge, l'overlay ne redessine rien et n'utilise pas le
+  processeur.
+
+## Aperçu
+
+<p align="center">
+  <img src="docs/editeur.png" alt="L'éditeur : calques à gauche, aperçu sur un décor au centre, réglages du calque à droite">
+</p>
+
+L'éditeur : les calques à gauche, l'aperçu au centre (sur un fond sombre, clair, un
+décor ou ta propre capture d'écran du jeu), et les réglages du calque à droite.
+Maintiens le clic sur l'aperçu pour tester les animations.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/bibliotheque.png" alt="La bibliothèque de réticules"></td>
+    <td width="50%"><img src="docs/profils.png" alt="La page des profils avec les jeux associés"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Bibliothèque</b> : survole un réticule animé pour le voir bouger.</td>
+    <td align="center"><b>Profils</b> : jeux associés, partage et codes Valorant.</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/options.png" alt="Les options : visée, réticule par arme, fenêtres de jeu"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><b>Options</b> : réticule en visant, réticule par arme et fenêtres de jeu.</td>
+  </tr>
+</table>
+
+## Installer
+
+1. Télécharge `mire.exe` dans les
+   [Releases](https://github.com/MasterBougli/mire/releases/latest).
+2. Lance-le. Mire se range près de l'horloge et la fenêtre de réglages s'ouvre.
+3. Choisis un réticule dans la **Bibliothèque**, puis ajuste-le dans l'**Éditeur**.
 
 L'exécutable n'est pas signé : Windows SmartScreen peut afficher « Windows a protégé
 votre ordinateur ». Clique sur « Informations complémentaires » puis « Exécuter quand
-même ».
+même ». Chaque release donne aussi les sommes SHA-256 des fichiers, pour vérifier ce que
+tu as téléchargé.
 
-## Compiler et lancer
+### Raccourcis
+
+| Raccourci | Action |
+|---|---|
+| `Ctrl + Alt + H` | Afficher ou masquer le réticule |
+| `Ctrl + Alt + →` / `←` | Profil suivant / précédent |
+| `Ctrl + Alt + O` | Ouvrir les réglages |
+
+Tu peux les changer dans **Options › Raccourcis clavier**.
+
+## Changer de réticule tout seul
+
+| Situation | Où le régler |
+|---|---|
+| Un réticule différent pour chaque jeu | **Profils › Jeux associés** : ajoute le titre de la fenêtre du jeu, par exemple `VALORANT`. |
+| Un autre réticule en visant | **Options › Visée** : « Afficher un autre profil tant que le clic droit est maintenu ». |
+| Un réticule par arme | **Options › Réticule par arme** : associe une touche à un profil. |
+
+Mire lit seulement le titre de la fenêtre au premier plan. Pour les touches d'arme, il
+ne regarde que les touches que tu as choisies, et seulement quand le jeu est au premier
+plan : il ne sait donc pas quelle arme tu tiens vraiment (molette, arme ramassée,
+munitions vides).
+
+## Codes de réticule
+
+- **Code Mire** (`MIRE1:…`) : contient tout le profil, animations et images comprises.
+  Bouton **Copier le code** dans la page Profils.
+- **Code Valorant** (`0;P;…`) : colle-le dans la Bibliothèque pour l'importer. Le bouton
+  **Copier en code Valorant** fait l'inverse, quand le réticule peut être dessiné par
+  Valorant (des croix et un point d'une seule couleur, sans cercle ni image). Les
+  animations ne passent pas dans Valorant.
+
+Riot ne documente pas le format de ces codes : la table des clés vient des outils de la
+communauté.
+
+## Mises à jour
+
+À l'ouverture des réglages, Mire demande à GitHub s'il existe une version plus récente.
+C'est son seul accès à Internet, et il n'envoie rien te concernant. Si une version est
+disponible, un bouton apparaît : Mire la télécharge, vérifie sa somme SHA-256, remplace
+`mire.exe` et redémarre. Tu peux couper cette vérification dans **Options › Mises à
+jour**.
+
+## Ce que Mire ne fait pas
+
+Mire dessine une fenêtre transparente, toujours au premier plan et traversée par les
+clics. Il ne s'injecte dans aucun processus, n'utilise aucun hook, ne lit pas la mémoire
+des jeux et ne modifie aucun fichier de jeu. Les clics de souris et les touches d'arme
+arrivent par Raw Input, l'API standard de Windows.
+
+> [!WARNING]
+> Les règles de chaque jeu restent les tiennes : vérifie que les overlays de réticule y
+> sont autorisés avant de jouer en compétitif.
+
+## Configuration
+
+- Si `mire_config.json` se trouve à côté de `mire.exe`, Mire l'utilise : c'est le
+  **mode portable**, pratique sur une clé USB.
+- Sinon, la configuration est dans `%APPDATA%\Mire\mire_config.json`.
+
+On passe d'un mode à l'autre dans **Options › Fichier de configuration**.
+
+## Piloter Mire depuis Claude (serveur MCP)
+
+`mire.exe --mcp` lance un serveur MCP : une IA comme Claude peut alors créer et régler tes
+réticules pour toi. Pour l'ajouter à Claude Code :
+
+```powershell
+claude mcp add mire -- "C:\chemin\vers\mire.exe" --mcp
+```
+
+Quand l'overlay tourne, c'est lui qui écrit le fichier de configuration : le serveur lui
+envoie les changements par message, et ils s'affichent tout de suite.
+
+Outils : `get_state`, `get_profile`, `list_presets`, `render`, `apply_preset`,
+`update_layer`, `add_layer`, `remove_layer`, `set_active_profile`, `update_profile`,
+`import_code`, `update_options`, `set_visible`, `ui_screenshot`.
+
+## Pour les développeurs
+
+### Compiler
 
 ```powershell
 cargo build --release
 .\target\release\mire.exe
 ```
 
-Un seul exécutable, trois modes :
+Un seul exécutable, plusieurs modes :
 
 | Commande | Rôle |
 |---|---|
 | `mire.exe` | Overlay, icône près de l'horloge et raccourcis clavier |
 | `mire.exe --settings` | Fenêtre de réglages (ouverte par l'overlay) |
 | `mire.exe --mcp` | Serveur MCP sur l'entrée / la sortie standard |
+| `mire.exe --after-update` | Relance après une mise à jour |
 
-Tests : `cargo test`.
+Tests : `cargo test`. Chaque envoi sur GitHub les lance aussi
+(`.github/workflows/ci.yml`).
 
-## Configuration
+### Publier une version
 
-- Si `mire_config.json` se trouve à côté de `mire.exe`, Mire l'utilise : c'est le
-  **mode portable**.
-- Sinon, la configuration est dans `%APPDATA%\Mire\mire_config.json`. Cet emplacement
-  reste modifiable même si Mire est installé dans « Program Files ».
-
-On passe d'un mode à l'autre dans **Options › Fichier de configuration**.
-
-## Serveur MCP
-
-Pour l'ajouter à Claude Code :
-
-```powershell
-claude mcp add mire -- "C:\chemin\vers\mire.exe" --mcp
-```
-
-Quand l'overlay tourne, c'est lui qui
-écrit le fichier de configuration : le serveur lui envoie les changements par message.
-Un programme lancé depuis une application empaquetée (comme l'app Claude) ne voit
-qu'une copie privée de `%APPDATA%`.
-
-Outils : `get_state`, `get_profile`, `list_presets`, `render`, `apply_preset`,
-`update_layer`, `add_layer`, `remove_layer`, `set_active_profile`, `import_code`,
-`update_options`, `set_visible`, `ui_screenshot`.
-
-## Codes de réticule
-
-La Bibliothèque importe deux sortes de codes :
-
-- les codes Mire (`MIRE1:…`), qui contiennent le profil complet ;
-- les codes de réticule Valorant (`0;P;…`). Seul le réticule principal est importé,
-  au repos.
-
-Riot ne documente pas le format Valorant : la table des clés vient des outils de la
-communauté.
-
-## Signer l'exécutable
-
-Une signature de code identifie l'éditeur de `mire.exe`. C'est le moyen le plus efficace
-de limiter les faux positifs des antivirus et l'avertissement SmartScreen.
-
-1. Obtiens un certificat de signature de code auprès d'une autorité reconnue. Ce peut
-   être un certificat OV ou EV, ou un service de signature dans le cloud. Les projets
-   open source peuvent aussi passer par SignPath Foundation.
-2. Signe après chaque compilation :
-
-   ```powershell
-   .\scripts\sign.ps1 -Thumbprint <empreinte du certificat>
-   .\scripts\sign.ps1 -PfxPath C:\chemin\certificat.pfx
-   ```
-
-   Le script signe en SHA-256 avec horodatage, puis affiche la signature. Les
-   certificats sur clé matérielle ou dans le cloud demandent en général `signtool.exe`
-   et l'outil du fournisseur.
-3. En cas de faux positif malgré tout, soumets le fichier à l'éditeur de l'antivirus.
-   Pour Microsoft Defender, c'est le portail de soumission de fichiers de Microsoft.
-
-L'exécutable embarque déjà ses informations de version (nom, description, version), ce
-qui aide aussi à le faire reconnaître.
-
-## Publier une version
-
-1. Change `version` dans `Cargo.toml` (par exemple `1.2.0`) et commite.
+1. Change `version` dans `Cargo.toml` (par exemple `1.3.0`) et commite.
 2. Crée et pousse le tag correspondant :
 
    ```powershell
-   git tag v1.2.0
-   git push origin v1.2.0
+   git tag v1.3.0
+   git push origin v1.3.0
    ```
 
-Le workflow `.github/workflows/release.yml` compile Mire sous Windows, lance les tests et
-publie la release avec `mire.exe`, une archive zip et les sommes SHA-256.
+Le workflow `.github/workflows/release.yml` compile Mire, lance les tests et publie la
+release avec `mire.exe`, une archive zip et les sommes SHA-256. La mise à jour
+automatique s'appuie sur ces fichiers.
+
+## Licence
+
+Aucune licence : tous droits réservés. Tu peux télécharger et utiliser Mire, mais pas
+copier, modifier ou redistribuer son code sans accord.

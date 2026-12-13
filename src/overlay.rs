@@ -6,7 +6,9 @@
 //!
 //! Les clics de souris arrivent par Raw Input (l'API standard de Windows, sans hook) :
 //! l'overlay dort tant que rien ne bouge et ne se réveille que pour un clic ou une
-//! animation en cours.
+//! animation en cours. Si les touches d'arme sont activées, le clavier passe aussi par
+//! Raw Input, mais seules les touches choisies sont prises en compte, et seulement
+//! quand le jeu est au premier plan.
 
 use crate::config::*;
 use crate::render::{self, Animator, ImageCache, Input, LayerFx};
@@ -14,7 +16,7 @@ use crate::win::*;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
@@ -26,7 +28,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -43,6 +45,9 @@ const BUTTON_FLAGS: u16 = (RI_MOUSE_LEFT_BUTTON_DOWN
     | RI_MOUSE_RIGHT_BUTTON_DOWN
     | RI_MOUSE_RIGHT_BUTTON_UP) as u16;
 
+/// Drapeau Raw Input d'une touche relâchée.
+const RI_KEY_BREAK: u16 = 1;
+
 const HK_TOGGLE: i32 = 1;
 const HK_NEXT: i32 = 2;
 const HK_PREV: i32 = 3;
@@ -58,6 +63,8 @@ enum Ev {
     Hotkey(i32),
     /// Boutons de la souris (drapeaux Raw Input).
     Buttons(u16),
+    /// Appui sur une touche d'arme surveillée (code de touche virtuelle).
+    Key(u32),
     /// Configuration reçue par WM_COPYDATA (déjà enregistrée si demandé).
     Apply(Box<Config>),
     Reload,
@@ -72,6 +79,13 @@ thread_local! {
     static EVENTS: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
 }
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Touches d'arme surveillées (un bit par code de touche virtuelle) : les autres
+/// touches sont ignorées dès leur arrivée.
+static WATCHED_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn key_watched(vk: u32) -> bool {
+    vk < 256 && WATCHED_KEYS[(vk / 64) as usize].load(Ordering::Relaxed) & (1 << (vk % 64)) != 0
+}
 
 fn push(ev: Ev) {
     EVENTS.with(|e| e.borrow_mut().push(ev));
@@ -82,10 +96,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_MIRE_TRAY => push(Ev::Tray((lp as u32) & 0xFFFF)),
         WM_HOTKEY => push(Ev::Hotkey(wp as i32)),
         WM_INPUT => {
-            if let Some(flags) = unsafe { raw_buttons(lp) } {
-                if flags & BUTTON_FLAGS != 0 {
-                    push(Ev::Buttons(flags));
-                }
+            match unsafe { raw_event(lp) } {
+                Some(Raw::Mouse(flags)) if flags & BUTTON_FLAGS != 0 => push(Ev::Buttons(flags)),
+                Some(Raw::KeyDown(vk)) if key_watched(vk) => push(Ev::Key(vk)),
+                _ => {}
             }
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
         }
@@ -101,8 +115,15 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     0
 }
 
-/// Drapeaux de boutons d'un message WM_INPUT de souris.
-unsafe fn raw_buttons(lp: LPARAM) -> Option<u16> {
+enum Raw {
+    /// Drapeaux de boutons de la souris.
+    Mouse(u16),
+    /// Touche enfoncée (code de touche virtuelle).
+    KeyDown(u32),
+}
+
+/// Contenu utile d'un message WM_INPUT.
+unsafe fn raw_event(lp: LPARAM) -> Option<Raw> {
     let mut ri: RAWINPUT = unsafe { std::mem::zeroed() };
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
     let n = unsafe {
@@ -114,10 +135,42 @@ unsafe fn raw_buttons(lp: LPARAM) -> Option<u16> {
             std::mem::size_of::<RAWINPUTHEADER>() as u32,
         )
     };
-    if n == u32::MAX || ri.header.dwType != RIM_TYPEMOUSE {
+    if n == u32::MAX {
         return None;
     }
-    Some(unsafe { ri.data.mouse.Anonymous.Anonymous.usButtonFlags })
+    match ri.header.dwType {
+        RIM_TYPEMOUSE => Some(Raw::Mouse(unsafe {
+            ri.data.mouse.Anonymous.Anonymous.usButtonFlags
+        })),
+        RIM_TYPEKEYBOARD => {
+            let kb = unsafe { ri.data.keyboard };
+            (kb.Flags & RI_KEY_BREAK == 0).then_some(Raw::KeyDown(kb.VKey as u32))
+        }
+        _ => None,
+    }
+}
+
+/// Surveille les touches données (liste vide : plus de clavier du tout).
+fn watch_keys(host: HWND, keys: &[u32]) {
+    for w in &WATCHED_KEYS {
+        w.store(0, Ordering::Relaxed);
+    }
+    for &vk in keys.iter().filter(|&&vk| vk < 256) {
+        WATCHED_KEYS[(vk / 64) as usize].fetch_or(1 << (vk % 64), Ordering::Relaxed);
+    }
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // générique
+        usUsage: 0x06,     // clavier
+        dwFlags: if keys.is_empty() {
+            RIDEV_REMOVE
+        } else {
+            RIDEV_INPUTSINK
+        },
+        hwndTarget: if keys.is_empty() { null_mut() } else { host },
+    };
+    unsafe {
+        RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
 }
 
 /// Configuration envoyée par les réglages ou le serveur MCP. L'enregistrement se fait
@@ -268,6 +321,12 @@ struct Overlay {
     /// Le jeu (ou les réglages de Mire) est au premier plan.
     game_focus: bool,
     last_fg_check: Instant,
+    /// Titre de la fenêtre au premier plan au dernier contrôle.
+    last_title: String,
+    /// Profil dessiné : le profil actif, ou celui de la visée pendant le clic droit.
+    shown_profile: usize,
+    /// Touches d'arme actuellement surveillées.
+    watched: Vec<u32>,
     last_tick: Instant,
     last_topmost: Instant,
     tray_icon: HICON,
@@ -345,7 +404,11 @@ impl Overlay {
                 d[3] = s[3];
             }
             let (cx, cy) = self.monitor.center();
-            let p = self.cfg.profile();
+            let p = self
+                .cfg
+                .profiles
+                .get(self.shown_profile)
+                .unwrap_or(self.cfg.profile());
             let pos = POINT {
                 x: cx + p.offset_x - (w / 2) as i32,
                 y: cy + p.offset_y - (h / 2) as i32,
@@ -390,27 +453,78 @@ impl Overlay {
         self.last_topmost = Instant::now();
     }
 
+    fn shown_layers(&self) -> &[Layer] {
+        &self
+            .cfg
+            .profiles
+            .get(self.shown_profile)
+            .unwrap_or(self.cfg.profile())
+            .layers
+    }
+
     /// Sans Raw Input : faut-il interroger la souris / animer à haute fréquence ?
     fn needs_fast_tick(&self) -> bool {
         let o = &self.cfg.options;
-        (o.visible && render::has_animation(&self.cfg.profile().layers))
-            || o.ads_mode != AdsMode::Off
+        (o.visible && render::has_animation(self.shown_layers())) || o.ads_mode != AdsMode::Off
+    }
+
+    /// Des profils s'activent selon le jeu au premier plan.
+    fn auto_profiles(&self) -> bool {
+        self.cfg.profiles.iter().any(|p| !p.games.is_empty())
     }
 
     /// Quand se réveiller ensuite : à la prochaine image, ou plus tard si tout est au repos.
     fn next_wait(&self) -> Option<Duration> {
         let animating = if self.raw_input {
-            self.shown && self.animator.busy(&self.cfg.profile().layers)
+            self.shown && self.animator.busy(self.shown_layers())
         } else {
             self.needs_fast_tick()
         };
         if animating {
             None
-        } else if self.cfg.options.game_only {
+        } else if self.cfg.options.game_only || self.auto_profiles() {
             Some(IDLE_GAME_ONLY)
         } else {
             Some(IDLE)
         }
+    }
+
+    /// Touches à surveiller d'après les options (aucune si la fonction est coupée).
+    fn update_key_watch(&mut self) {
+        let o = &self.cfg.options;
+        let mut keys: Vec<u32> = if o.weapon_keys_on {
+            o.weapon_keys
+                .iter()
+                .filter(|k| k.vk != 0 && !k.profile.is_empty())
+                .map(|k| k.vk)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        keys.sort_unstable();
+        keys.dedup();
+        if keys != self.watched {
+            watch_keys(self.host, &keys);
+            self.watched = keys;
+        }
+    }
+
+    /// Touche d'arme : active le profil associé, seulement si le jeu est au premier plan.
+    fn on_weapon_key(&mut self, vk: u32) {
+        let o = &self.cfg.options;
+        if !o.weapon_keys_on {
+            return;
+        }
+        let Some(k) = o.weapon_keys.iter().find(|k| k.vk == vk) else {
+            return;
+        };
+        let Some(i) = self.cfg.profile_index(&k.profile) else {
+            return;
+        };
+        if !self.cfg.is_game_window(&window_title(foreground_window())) {
+            return;
+        }
+        self.select_profile(i);
     }
 
     fn on_buttons(&mut self, flags: u16) {
@@ -464,19 +578,27 @@ impl Overlay {
         self.buttons
     }
 
-    /// Mode « jeu seulement » : le jeu (ou les réglages de Mire) est-il au premier plan ?
+    /// Suit la fenêtre au premier plan : active le profil associé à un jeu quand on y
+    /// passe, et indique si le réticule doit s'afficher en mode « jeu seulement ».
     /// Seul le titre de la fenêtre active est lu, rien dans le jeu lui-même.
-    fn game_in_front(&mut self, now: Instant) -> bool {
-        let o = &self.cfg.options;
-        if !o.game_only {
+    fn follow_foreground(&mut self, now: Instant) -> bool {
+        if !self.cfg.options.game_only && !self.auto_profiles() {
             return true;
         }
         if now.duration_since(self.last_fg_check) >= Duration::from_millis(100) {
             self.last_fg_check = now;
             let title = window_title(foreground_window());
-            self.game_focus = title == SETTINGS_TITLE || title_matches(&title, &o.game_titles);
+            if title != self.last_title {
+                // Seulement au changement de fenêtre : un choix manuel fait ensuite reste.
+                if let Some(i) = self.cfg.profile_for_window(&title) {
+                    self.select_profile(i);
+                }
+                self.last_title = title;
+            }
+            self.game_focus =
+                self.last_title == SETTINGS_TITLE || self.cfg.is_game_window(&self.last_title);
         }
-        self.game_focus
+        !self.cfg.options.game_only || self.game_focus
     }
 
     fn tick(&mut self) {
@@ -489,6 +611,7 @@ impl Overlay {
         };
         self.last_tick = now;
 
+        let in_game = self.follow_foreground(now);
         let input = self.read_input();
         let presses = if self.raw_input {
             std::mem::take(&mut self.right_presses)
@@ -504,12 +627,25 @@ impl Overlay {
                 }
                 self.ads_toggled
             }
+            AdsMode::Swap => false,
         };
         self.prev_right = input.right;
 
-        let show = self.cfg.options.visible && !ads_hidden && self.game_in_front(now);
+        // Visée avec un autre profil : on dessine ce profil tant que le clic droit est tenu.
+        let swap = match self.cfg.options.ads_mode {
+            AdsMode::Swap if input.right => self.cfg.profile_index(&self.cfg.options.ads_profile),
+            _ => None,
+        };
+        let shown = swap.unwrap_or(self.cfg.active);
+        if shown != self.shown_profile {
+            self.shown_profile = shown;
+            self.animator.reset();
+            self.dirty = true;
+        }
+
+        let show = self.cfg.options.visible && !ads_hidden && in_game;
         if show {
-            let layers = &self.cfg.profiles[self.cfg.active].layers;
+            let layers = &self.cfg.profiles[self.shown_profile].layers;
             let fx = self.animator.update(layers, input, dt);
             if self.dirty || fx != self.last_fx {
                 let pm = render::render(layers, Some(&fx), &mut self.images);
@@ -548,12 +684,19 @@ impl Overlay {
         let autostart_changed =
             new.options.start_with_windows != self.cfg.options.start_with_windows;
         let monitor_changed = new.options.monitor != self.cfg.options.monitor;
+        let games = |c: &Config| -> Vec<Vec<String>> {
+            c.profiles.iter().map(|p| p.games.clone()).collect()
+        };
         let game_changed = new.options.game_only != self.cfg.options.game_only
-            || new.options.game_titles != self.cfg.options.game_titles;
+            || new.options.game_titles != self.cfg.options.game_titles
+            || games(&new) != games(&self.cfg);
         self.cfg = new;
+        // Recalculé à la prochaine image (profil supprimé, visée changée…).
+        self.shown_profile = usize::MAX;
         if game_changed {
             self.last_fg_check = Instant::now() - Duration::from_secs(1);
         }
+        self.update_key_watch();
         if hotkeys_changed {
             self.register_hotkeys();
         }
@@ -677,6 +820,7 @@ impl Overlay {
             Ev::Hotkey(HK_OPEN) => open_settings(),
             Ev::Hotkey(_) => {}
             Ev::Buttons(flags) => self.on_buttons(flags),
+            Ev::Key(vk) => self.on_weapon_key(vk),
             Ev::Apply(cfg) => self.apply(*cfg),
             Ev::Reload => self.apply(Config::load()),
             Ev::OpenSettings => open_settings(),
@@ -738,6 +882,9 @@ pub fn run(open_settings_window: bool) {
         }
         return;
     }
+
+    // Reste d'une mise à jour : l'ancien exécutable, renommé pendant le remplacement.
+    crate::update::cleanup_old();
 
     let cfg = Config::load();
     if !Config::path().exists() {
@@ -822,12 +969,16 @@ pub fn run(open_settings_window: bool) {
             was_idle: false,
             game_focus: true,
             last_fg_check: Instant::now() - Duration::from_secs(1),
+            last_title: String::new(),
+            shown_profile: usize::MAX,
+            watched: Vec::new(),
             last_tick: Instant::now(),
             last_topmost: Instant::now(),
             tray_icon,
             dib: None,
         };
         app.register_hotkeys();
+        app.update_key_watch();
         app.tray(NIM_ADD);
         app.tick();
 
@@ -914,6 +1065,9 @@ pub fn run(open_settings_window: bool) {
                 hwndTarget: null_mut(),
             };
             RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+        if !app.watched.is_empty() {
+            watch_keys(host, &[]);
         }
         for id in [HK_TOGGLE, HK_NEXT, HK_PREV, HK_OPEN] {
             UnregisterHotKey(host, id);

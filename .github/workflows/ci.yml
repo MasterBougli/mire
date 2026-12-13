@@ -1,0 +1,40 @@
+# Vérifie chaque envoi de code : compilation et tests sous Windows.
+name: Vérification
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust stable
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilation (avertissements refusés)
+        run: cargo build --locked
+        env:
+          RUSTFLAGS: -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+        env:
+          RUSTFLAGS: -D warnings

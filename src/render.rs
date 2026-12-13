@@ -508,9 +508,9 @@ pub fn render_sized(
         }
         // Chaque calque est dessiné seul puis superposé : un calque fixe n'est
         // redessiné que s'il change, même quand un autre calque est animé.
-        let hit = cache.layers[i].as_ref().is_some_and(|e| {
-            e.n == n && e.fx == f && e.ring_ref == ring_ref && e.layer == *l
-        });
+        let hit = cache.layers[i]
+            .as_ref()
+            .is_some_and(|e| e.n == n && e.fx == f && e.ring_ref == ring_ref && e.layer == *l);
         if !hit {
             let mut lp = Pixmap::new(n, n).expect("taille de canevas valide");
             draw_layer(&mut lp, l, &f, c, ring_ref, &mut cache.images);
@@ -995,6 +995,57 @@ fn draw_layer(
 
 #[cfg(test)]
 mod tests {
+    /// Images du README : `MIRE_FRAMES_DIR=… cargo test readme_frames -- --ignored`.
+    #[test]
+    #[ignore = "génère les images de la page GitHub"]
+    fn readme_frames() {
+        let Some(dir) = std::env::var_os("MIRE_FRAMES_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::icon::draw_icon(256)
+            .save_png(dir.join("logo.png"))
+            .unwrap();
+        let presets = crate::presets::all();
+        let names = [
+            "Recul : point qui monte",
+            "Recul : T levé",
+            "Recul : traînée",
+            "Recul : cercle qui s'ouvre",
+            "Recul : jauge",
+            "Recul : barre étirée",
+        ];
+        // Clic maintenu : montée, tenue, relâchement, repos.
+        let mut seq: Vec<(f32, bool)> = Vec::new();
+        seq.extend((0..=10).map(|i| (i as f32 / 10.0, true)));
+        seq.extend(std::iter::repeat_n((1.0, true), 6));
+        seq.extend((0..=8).rev().map(|i| (i as f32 / 8.0, false)));
+        seq.extend(std::iter::repeat_n((0.0, false), 6));
+        let mut cache = ImageCache::default();
+        for (k, name) in names.iter().enumerate() {
+            let p = presets.iter().find(|p| p.name == *name).expect(name);
+            for (f, (progress, held)) in seq.iter().enumerate() {
+                let input = Input {
+                    left: *held,
+                    right: false,
+                };
+                let fx = fx_at(&p.layers, input, *progress);
+                let pm = render(&p.layers, Some(&fx), &mut cache);
+                pm.save_png(dir.join(format!("{k}_{f:02}.png"))).unwrap();
+            }
+        }
+        std::fs::write(
+            dir.join("frames.json"),
+            serde_json::to_string(&serde_json::json!({
+                "names": names,
+                "held": seq.iter().map(|s| s.1).collect::<Vec<_>>(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     use super::*;
 
     /// Dessine les calques en ASCII : '#' = couleur, 'o' = contour, '.' = vide.
@@ -1215,11 +1266,22 @@ mod tests {
             // Appui, relâché à mi-course, nouvel appui pendant le retour.
             let v = simulate(&l, 1200, |t| t < 100 || (150..400).contains(&t));
             for w in v.windows(2) {
-                assert!((w[1] - w[0]).abs() < 1.5, "{c:?} : saut {} → {}", w[0], w[1]);
+                assert!(
+                    (w[1] - w[0]).abs() < 1.5,
+                    "{c:?} : saut {} → {}",
+                    w[0],
+                    w[1]
+                );
             }
             let peak = v.iter().cloned().fold(f32::MIN, f32::max);
-            assert!(peak <= 10.0 * c.max_value() + 1e-3, "{c:?} dépasse : {peak}");
-            assert!(v.last().unwrap().abs() < 1e-3, "{c:?} ne revient pas au repos");
+            assert!(
+                peak <= 10.0 * c.max_value() + 1e-3,
+                "{c:?} dépasse : {peak}"
+            );
+            assert!(
+                v.last().unwrap().abs() < 1e-3,
+                "{c:?} ne revient pas au repos"
+            );
         }
         // « Coup sec » part plus vite que « Douce ».
         let snap = simulate(&spread_layer(Curve::Snap, 0.0), 40, |_| true);
@@ -1234,7 +1296,10 @@ mod tests {
     fn delay_ignores_short_clicks() {
         let l = spread_layer(Curve::Smooth, 120.0);
         let tap = simulate(&l, 400, |t| t < 80);
-        assert!(tap.iter().all(|&x| x == 0.0), "un clic bref ne doit rien déclencher");
+        assert!(
+            tap.iter().all(|&x| x == 0.0),
+            "un clic bref ne doit rien déclencher"
+        );
         let burst = simulate(&l, 400, |t| t < 300);
         assert!(burst[20] == 0.0 && burst[40] > 0.0);
     }
@@ -1305,14 +1370,25 @@ mod tests {
             right: false,
         };
         let layers = [l];
-        let rest = render(&layers, Some(&fx_at(&layers, held, 0.0)), &mut ImageCache::default());
-        let moved = render(&layers, Some(&fx_at(&layers, held, 1.0)), &mut ImageCache::default());
+        let rest = render(
+            &layers,
+            Some(&fx_at(&layers, held, 0.0)),
+            &mut ImageCache::default(),
+        );
+        let moved = render(
+            &layers,
+            Some(&fx_at(&layers, held, 1.0)),
+            &mut ImageCache::default(),
+        );
         assert_eq!(rest.width(), moved.width());
         let n = moved.width() as usize;
         let a = |pm: &Pixmap, x: usize, y: usize| pm.data()[(y * n + x) * 4 + 3];
         let y = n / 2 - 8; // hauteur de la branche du haut
         assert!(a(&rest, n / 2, y) > 0 && a(&moved, n / 2, y) == 0);
-        assert!(a(&moved, n / 2 + 6, y) > 0, "la branche du haut s'est décalée de 6 px");
+        assert!(
+            a(&moved, n / 2 + 6, y) > 0,
+            "la branche du haut s'est décalée de 6 px"
+        );
         // Le canevas prévoit la place du déplacement.
         let mut plain = layers[0].clone();
         plain.anim.arm_dx = [0.0; 4];

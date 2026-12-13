@@ -227,6 +227,22 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
             "inputSchema": { "type": "object", "properties": { "profile": profile_arg() }, "required": ["profile"] }
         },
         {
+            "name": "update_profile",
+            "title": "Modifier un profil",
+            "description": "Modifie le nom, les jeux associés (games : morceaux de titre de fenêtre \
+    qui activent ce profil tout seul) ou le décalage (offset_x, offset_y en pixels) d'un profil.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "profile": profile_arg(),
+                    "name": { "type": "string" },
+                    "games": { "type": "array", "items": { "type": "string" } },
+                    "offset_x": { "type": "integer" },
+                    "offset_y": { "type": "integer" }
+                }
+            }
+        },
+        {
             "name": "import_code",
             "title": "Importer un code de réticule",
             "description": "Importe un code de partage Mire (MIRE1:…) ou un code de réticule Valorant \
@@ -244,8 +260,12 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
             "name": "update_options",
             "title": "Modifier les options",
             "description": "Modifie les options générales (fusion des champs donnés). Champs : visible, \
-    ads_mode (Off|Hold|Toggle), game_only (n'afficher le réticule que si le jeu est au premier plan), \
-    game_titles (morceaux du titre de la fenêtre du jeu), start_with_windows, start_minimized, monitor.",
+    ads_mode (Off|Hold|Toggle|Swap), ads_profile (nom du profil affiché en visant avec Swap), \
+    game_only (n'afficher le réticule que si le jeu est au premier plan), \
+    game_titles (morceaux du titre de la fenêtre du jeu), weapon_keys_on, \
+    weapon_keys ([{vk: code de touche virtuelle, ex. 49 pour « 1 », profile: nom du profil}]), \
+    check_updates, start_with_windows, start_minimized, monitor. \
+    Les jeux qui activent un profil tout seul se règlent par profil (champ « games » du profil).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "changes": { "type": "object" } },
@@ -299,6 +319,7 @@ fn call(params: &Value) -> Value {
         "add_layer" => add_layer(&args),
         "remove_layer" => remove_layer(&args),
         "set_active_profile" => set_active_profile(&args),
+        "update_profile" => update_profile(&args),
         "set_visible" => set_visible(&args),
         "import_code" => import_code(&args),
         "update_options" => update_options(&args),
@@ -422,8 +443,14 @@ fn get_state() -> ToolResult {
         "options": {
             "monitor": cfg.options.monitor,
             "ads_mode": cfg.options.ads_mode,
+            "ads_profile": cfg.options.ads_profile,
             "game_only": cfg.options.game_only,
             "game_titles": cfg.options.game_titles,
+            "weapon_keys_on": cfg.options.weapon_keys_on,
+            "weapon_keys": cfg.options.weapon_keys.iter().map(|k| json!({
+                "key": vk_name(k.vk), "vk": k.vk, "profile": k.profile,
+            })).collect::<Vec<_>>(),
+            "check_updates": cfg.options.check_updates,
             "start_with_windows": cfg.options.start_with_windows,
             "hotkeys": {
                 "toggle": cfg.options.hotkeys.toggle.map(|h| h.label()),
@@ -451,7 +478,15 @@ fn get_profile(args: &Value) -> ToolResult {
             }
         }
     }
-    Ok(vec![text(format!("Profil n°{p} :\n{}", pretty(&v)))])
+    let valorant = match crate::valorant::export(&cfg.profiles[p]) {
+        Ok((code, notes)) if notes.is_empty() => format!("Code Valorant : {code}"),
+        Ok((code, notes)) => format!("Code Valorant : {code}\n({})", notes.join(" ")),
+        Err(e) => format!("Pas exportable vers Valorant : {e}"),
+    };
+    Ok(vec![text(format!(
+        "Profil n°{p} :\n{}\n\n{valorant}",
+        pretty(&v)
+    ))])
 }
 
 fn list_presets() -> ToolResult {
@@ -605,6 +640,63 @@ fn set_active_profile(args: &Value) -> ToolResult {
     ))])
 }
 
+fn update_profile(args: &Value) -> ToolResult {
+    let mut cfg = Config::load();
+    let p = resolve_profile(&cfg, args.get("profile"))?;
+    let mut changed = Vec::new();
+    if let Some(name) = args.get("name").and_then(Value::as_str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("le nom ne peut pas être vide".into());
+        }
+        let old = cfg.profiles[p].name.clone();
+        cfg.profiles[p].name = name.to_string();
+        cfg.rename_profile_refs(&old, name);
+        changed.push("nom");
+    }
+    if let Some(v) = args.get("games") {
+        let games: Vec<String> =
+            serde_json::from_value(v.clone()).map_err(|_| "games : liste de textes attendue")?;
+        cfg.profiles[p].games = games
+            .into_iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        changed.push("jeux associés");
+    }
+    for (key, slot) in [("offset_x", 0), ("offset_y", 1)] {
+        if let Some(v) = args.get(key) {
+            let n = v.as_i64().ok_or(format!("{key} : nombre entier attendu"))? as i32;
+            let pr = &mut cfg.profiles[p];
+            if slot == 0 {
+                pr.offset_x = n;
+            } else {
+                pr.offset_y = n;
+            }
+            changed.push(if slot == 0 {
+                "décalage X"
+            } else {
+                "décalage Y"
+            });
+        }
+    }
+    if changed.is_empty() {
+        return Err("rien à modifier : donne name, games, offset_x ou offset_y".into());
+    }
+    let cfg = commit(cfg)?;
+    let pr = &cfg.profiles[p];
+    Ok(vec![text(format!(
+        "Profil n°{p} « {} » modifié ({}). Jeux associés : {}.",
+        pr.name,
+        changed.join(", "),
+        if pr.games.is_empty() {
+            "aucun".to_string()
+        } else {
+            pr.games.join(", ")
+        }
+    ))])
+}
+
 fn set_visible(args: &Value) -> ToolResult {
     let visible = args
         .get("visible")
@@ -625,7 +717,10 @@ fn import_code(args: &Value) -> ToolResult {
         .get("code")
         .and_then(Value::as_str)
         .ok_or("code manquant")?;
-    let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    let replace = args
+        .get("replace")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let profile = Profile::from_any_code(code)?;
     let mut cfg = Config::load();
     let n = profile.layers.len();
@@ -659,7 +754,10 @@ fn update_options(args: &Value) -> ToolResult {
     if let Some(o) = v.as_object_mut() {
         o.remove("hotkeys");
     }
-    Ok(vec![text(format!("Options mises à jour :\n{}", pretty(&v)))])
+    Ok(vec![text(format!(
+        "Options mises à jour :\n{}",
+        pretty(&v)
+    ))])
 }
 
 // --- Rendu ------------------------------------------------------------------
