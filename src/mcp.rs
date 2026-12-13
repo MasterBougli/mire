@@ -111,7 +111,9 @@ fn profile_arg() -> Value {
 
 fn tools() -> Value {
     let layer_fields = "Champs d'un calque : name, visible, kind (Cross|Dot|Circle|Square|Image), \
-color [r,g,b], opacity 0-1, thickness, length, gap, arms [haut,droite,bas,gauche] (booléens), \
+color [r,g,b], arm_colors (croix : [[r,g,b] ×4] pour une couleur par branche haut, droite, bas, \
+gauche, ou null pour une seule couleur), opacity 0-1, thickness, length, gap, \
+arms [haut,droite,bas,gauche] (booléens), \
 size, radius, filled, round, outline, outline_thickness, outline_color, outline_opacity, \
 offset_x, offset_y, rotation (degrés), antialias, anim {effect (None|Spread|Move|Pulse|Rotate|\
 Blink|Rainbow|Appear|Disappear), trigger (Always|LeftHeld|RightHeld|KeyHeld), key (code de \
@@ -209,6 +211,33 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
                     "changes": { "type": "object", "description": "Champs à régler tout de suite." }
                 },
                 "required": ["kind"]
+            }
+        },
+        {
+            "name": "move_layer",
+            "title": "Déplacer un calque",
+            "description": "Change l'ordre des calques : le calque passe à la place « to » \
+    (0 = tout en bas, dessiné en premier ; le dernier index = tout en haut, dessiné par-dessus).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "profile": profile_arg(),
+                    "layer": { "type": "integer", "minimum": 0 },
+                    "to": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["layer", "to"]
+            }
+        },
+        {
+            "name": "split_layer",
+            "title": "Séparer les branches d'une croix",
+            "description": "Remplace un calque croix par un calque par branche visible (même rendu), \
+    pour régler la couleur, le contour, l'animation et l'ordre de chaque branche. \
+    La branche du haut finit tout en haut.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "profile": profile_arg(), "layer": { "type": "integer", "minimum": 0 } },
+                "required": ["layer"]
             }
         },
         {
@@ -322,6 +351,8 @@ fn call(params: &Value) -> Value {
         "update_layer" => update_layer(&args),
         "add_layer" => add_layer(&args),
         "remove_layer" => remove_layer(&args),
+        "move_layer" => move_layer(&args),
+        "split_layer" => split_layer(&args),
         "set_active_profile" => set_active_profile(&args),
         "update_profile" => update_profile(&args),
         "set_visible" => set_visible(&args),
@@ -637,6 +668,54 @@ fn remove_layer(args: &Value) -> ToolResult {
     Ok(vec![text(format!(
         "Calque « {} » supprimé.",
         l.display_name()
+    ))])
+}
+
+fn move_layer(args: &Value) -> ToolResult {
+    let mut cfg = Config::load();
+    let p = resolve_profile(&cfg, args.get("profile"))?;
+    let i = layer_index(&cfg, p, args)?;
+    let layers = &mut cfg.profiles[p].layers;
+    let to = args
+        .get("to")
+        .and_then(Value::as_u64)
+        .ok_or("to (nouvelle place) manquant")?
+        .min(layers.len() as u64 - 1) as usize;
+    let l = layers.remove(i);
+    let name = l.display_name();
+    layers.insert(to, l);
+    let n = layers.len();
+    commit(cfg)?;
+    let place = if to + 1 == n {
+        "tout en haut".to_string()
+    } else if to == 0 {
+        "tout en bas".to_string()
+    } else {
+        format!("à la place n°{to}")
+    };
+    Ok(vec![text(format!("Calque « {name} » déplacé {place}."))])
+}
+
+fn split_layer(args: &Value) -> ToolResult {
+    let mut cfg = Config::load();
+    let p = resolve_profile(&cfg, args.get("profile"))?;
+    let i = layer_index(&cfg, p, args)?;
+    let layers = &mut cfg.profiles[p].layers;
+    if layers[i].kind != LayerKind::Cross {
+        return Err("seule une croix peut être séparée en branches".into());
+    }
+    let parts = layers[i].split_arms();
+    if parts.len() < 2 {
+        return Err("cette croix n'a qu'une branche visible".into());
+    }
+    let names: Vec<String> = parts.iter().map(Layer::display_name).collect();
+    let n = parts.len();
+    layers.splice(i..=i, parts);
+    commit(cfg)?;
+    Ok(vec![text(format!(
+        "Croix séparée en {n} calques (n°{i} à n°{}, du bas vers le haut) : {}.",
+        i + n - 1,
+        names.join(", ")
     ))])
 }
 

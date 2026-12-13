@@ -21,11 +21,15 @@
 
 - **Des réticules en calques** : croix, point, cercle, carré ou image, empilés
   comme dans un logiciel de dessin, avec contour, couleur, opacité et rotation.
+  Glisse les calques dans la liste pour choisir lequel passe par-dessus les autres.
+- **Une couleur par branche** : chaque branche de la croix peut avoir sa couleur. Le
+  bouton « Séparer les branches en calques » va plus loin : chaque branche devient un
+  calque, avec son contour, son animation et sa place dans l'ordre.
 - **Des animations** : une branche qui monte quand tu tires, un cercle qui s'ouvre, une
   couleur qui change en visant. Chaque branche de la croix peut bouger seule.
 - **Des animations au clavier** : le réticule s'ouvre quand tu sautes (Espace), se
   resserre quand tu t'accroupis (Ctrl)… avec la touche de ton choix.
-- **Une bibliothèque** de 48 réticules prêts à l'emploi, dont 22 réticules de
+- **Une bibliothèque** de 49 réticules prêts à l'emploi, dont 22 réticules de
   recul. Ce sont des effets visuels pilotés par ta souris : ils ne suivent pas le recul
   réel du jeu.
 - **Un réticule par jeu** : Mire active le bon profil dès que la fenêtre du jeu passe au
@@ -125,7 +129,7 @@ Mire ne regarde que les touches utilisées par tes animations et tes touches d'a
   Valorant (des croix et un point d'une seule couleur, sans cercle ni image).
 - **Code CS2** (`CS…`, ou l'ancien format `CSGO-…`) : colle-le dans la Bibliothèque pour
   l'importer. Le bouton **Copier en code CS2** fait l'inverse, pour une croix (complète
-  ou en T) et un point d'une seule couleur. Les tailles sont adaptées à la hauteur de
+  ou en T) et un point d'une seule couleur (branches comprises). Les tailles sont adaptées à la hauteur de
   ton écran. Dans CS2, colle le code dans les réglages du réticule (bouton de partage
   et d'import).
 
@@ -175,7 +179,8 @@ Quand l'overlay tourne, c'est lui qui écrit le fichier de configuration : le se
 envoie les changements par message, et ils s'affichent tout de suite.
 
 Outils : `get_state`, `get_profile`, `list_presets`, `render`, `apply_preset`,
-`update_layer`, `add_layer`, `remove_layer`, `set_active_profile`, `update_profile`,
+`update_layer`, `add_layer`, `remove_layer`, `move_layer`, `split_layer`,
+`set_active_profile`, `update_profile`,
 `import_code`, `update_options`, `set_visible`, `ui_screenshot`.
 
 ## Pour les développeurs

@@ -1538,11 +1538,25 @@ impl App {
         }
         let sel = self.selected;
         let mut notice: Option<(String, bool)> = None;
+        let mut split = false;
         let sc_out = scroll_area(self.scroll_to.map(|y| y.min(self.scroll_max))).show(ui, |ui| {
             let l = &mut self.cfg.profile_mut().layers[sel];
-            layer_props(ui, l, &mut notice);
+            layer_props(ui, l, &mut notice, &mut split);
         });
         self.scroll_max = (sc_out.content_size.y - sc_out.inner_rect.height()).max(0.0);
+        if split {
+            let layers = &mut self.cfg.profile_mut().layers;
+            let parts = layers[sel].split_arms();
+            let n = parts.len();
+            layers.splice(sel..=sel, parts);
+            // La branche du haut, en tête de liste.
+            self.selected = sel + n - 1;
+            self.animator.reset();
+            notice = Some((
+                format!("Croix séparée en {n} calques : glisse-les pour changer l'ordre"),
+                true,
+            ));
+        }
         if let Some((m, ok)) = notice {
             self.notify(m, ok);
         }
@@ -2861,7 +2875,27 @@ fn layer_row(ui: &mut Ui, i: usize, l: &Layer, selected: bool) -> (egui::Respons
         p.circle_stroke(c, 5.0, Stroke::new(1.5, DIM));
     }
     let sw = Rect::from_center_size(pos2(rect.left() + 42.0, rect.center().y), vec2(12.0, 12.0));
-    p.rect_filled(sw, CornerRadius::same(3), c32(l.color));
+    if l.kind == LayerKind::Cross && l.arm_colors.is_some() {
+        // Haut, droite, bas, gauche : un quart de la pastille chacun.
+        let (c, h) = (sw.center(), sw.width() / 2.0);
+        for (i, (a, b)) in [
+            (pos2(c.x - h, c.y - h), pos2(c.x + h, c.y - h)),
+            (pos2(c.x + h, c.y - h), pos2(c.x + h, c.y + h)),
+            (pos2(c.x + h, c.y + h), pos2(c.x - h, c.y + h)),
+            (pos2(c.x - h, c.y + h), pos2(c.x - h, c.y - h)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.add(egui::Shape::convex_polygon(
+                vec![c, a, b],
+                c32(l.arm_color(i)),
+                Stroke::NONE,
+            ));
+        }
+    } else {
+        p.rect_filled(sw, CornerRadius::same(3), c32(l.color));
+    }
     p.rect_stroke(
         sw,
         CornerRadius::same(3),
@@ -3078,7 +3112,7 @@ fn section(ui: &mut Ui, title_text: &str, open: bool, add: impl FnOnce(&mut Ui))
     });
 }
 
-fn layer_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) {
+fn layer_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>, split: &mut bool) {
     title(ui, "Propriétés du calque");
     ui.add_space(4.0);
     grid(ui, "general", |ui| {
@@ -3110,7 +3144,9 @@ fn layer_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) 
     });
 
     section(ui, "Forme", true, |ui| shape_props(ui, l, notice));
-    section(ui, "Couleur et opacité", true, |ui| color_props(ui, l));
+    section(ui, "Couleur et opacité", true, |ui| {
+        color_props(ui, l, split)
+    });
     section(ui, "Contour", true, |ui| outline_props(ui, l));
     section(ui, "Position et rotation", false, |ui| {
         transform_props(ui, l)
@@ -3204,20 +3240,66 @@ fn shape_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) 
     }
 }
 
-fn color_props(ui: &mut Ui, l: &mut Layer) {
+fn color_props(ui: &mut Ui, l: &mut Layer, split: &mut bool) {
     if l.kind == LayerKind::Image {
         grid(ui, "color", |ui| percent(ui, "Opacité", &mut l.opacity));
         return;
     }
+    let cross = l.kind == LayerKind::Cross;
+    let arms = l.arms.iter().filter(|&&a| a).count();
+    // Une seule branche (ex. après « Séparer ») : une seule couleur suffit.
+    if cross && (arms >= 2 || l.arm_colors.is_some()) {
+        let mut per_arm = l.arm_colors.is_some();
+        if ui
+            .checkbox(&mut per_arm, "Une couleur par branche")
+            .changed()
+        {
+            l.arm_colors = per_arm.then_some([l.color; 4]);
+        }
+    }
     grid(ui, "color", |ui| {
-        ui.label("Couleur");
-        ui.horizontal(|ui| color_button(ui, &mut l.color));
-        ui.end_row();
-        ui.label("");
-        swatches(ui, &mut l.color);
-        ui.end_row();
+        match (cross, l.arm_colors.as_mut()) {
+            (true, Some(colors)) => {
+                ui.label("Toutes");
+                // Pastille cochée seulement si les 4 branches ont déjà cette couleur.
+                const MIXED: Rgb = [1, 2, 3];
+                let same = colors.iter().all(|c| *c == colors[0]);
+                let mut all = if same { colors[0] } else { MIXED };
+                swatches(ui, &mut all);
+                if all != MIXED && !(same && all == colors[0]) {
+                    *colors = [all; 4];
+                }
+                ui.end_row();
+                for (i, sym) in ["↑", "→", "↓", "←"].iter().enumerate() {
+                    ui.label(format!("{sym} {}", ARM_NAMES[i]));
+                    ui.add_enabled_ui(l.arms[i], |ui| {
+                        ui.horizontal(|ui| color_button(ui, &mut colors[i]));
+                    });
+                    ui.end_row();
+                }
+            }
+            _ => {
+                ui.label("Couleur");
+                ui.horizontal(|ui| color_button(ui, &mut l.color));
+                ui.end_row();
+                ui.label("");
+                swatches(ui, &mut l.color);
+                ui.end_row();
+            }
+        }
         percent(ui, "Opacité", &mut l.opacity);
     });
+    if cross && arms >= 2 {
+        ui.add_space(4.0);
+        if ui.button("✂ Séparer les branches en calques").clicked() {
+            *split = true;
+        }
+        hint(
+            ui,
+            "Chaque branche devient un calque, avec sa couleur, son contour et son animation. \
+Glisse-les dans la liste pour choisir laquelle passe par-dessus les autres.",
+        );
+    }
 }
 
 fn outline_props(ui: &mut Ui, l: &mut Layer) {

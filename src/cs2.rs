@@ -474,11 +474,20 @@ fn fit(v: f32, min: f32, max: f32, what: &str, notes: &mut Vec<String>) -> f32 {
 /// de l'écran, enregistrée dans le code pour que CS2 garde les mêmes tailles.
 pub fn export(p: &Profile, screen_h: u32) -> Result<(String, Vec<String>), String> {
     let mut notes = Vec::new();
-    let layers: Vec<&Layer> = p
+    let owned = p
         .layers
         .iter()
         .filter(|l| l.visible && l.opacity > 0.0)
-        .collect();
+        .map(|l| {
+            l.with_single_color().ok_or_else(|| {
+                format!(
+                    "« {} » a des branches de couleurs différentes : CS2 n'a qu'une couleur.",
+                    l.display_name()
+                )
+            })
+        })
+        .collect::<Result<Vec<Layer>, String>>()?;
+    let layers: Vec<&Layer> = owned.iter().collect();
     if layers.is_empty() {
         return Err("Ce profil n'a aucun calque visible.".into());
     }

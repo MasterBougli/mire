@@ -75,9 +75,14 @@ trait LayerExt {
     fn arm_shift(self, dx: [f32; 4], dy: [f32; 4]) -> Layer;
     fn at(self, x: f32, y: f32) -> Layer;
     fn on_key(self, vk: u32) -> Layer;
+    fn arm_colors(self, colors: [Rgb; 4]) -> Layer;
 }
 
 impl LayerExt for Layer {
+    fn arm_colors(mut self, colors: [Rgb; 4]) -> Layer {
+        self.arm_colors = Some(colors);
+        self
+    }
     fn on_key(mut self, vk: u32) -> Layer {
         self.anim.trigger = Trigger::KeyHeld;
         self.anim.key = vk;
@@ -240,6 +245,15 @@ pub fn all() -> Vec<Preset> {
             vec![
                 cross(4.0, 2.0, 2.0, GREEN).named("Intérieur"),
                 cross(3.0, 2.0, 10.0, GREEN).opacity(0.5).named("Extérieur"),
+            ],
+        ),
+        // Une couleur par branche : la ligne horizontale ressort sur les murs, la
+        // verticale sur le sol et le ciel.
+        p(
+            "Croix bicolore",
+            vec![
+                cross(6.0, 2.0, 3.0, WHITE).arm_colors([CYAN, WHITE, CYAN, WHITE]),
+                dot(2.0, WHITE),
             ],
         ),
         // --- Animés ---

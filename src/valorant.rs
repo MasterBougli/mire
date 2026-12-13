@@ -248,11 +248,20 @@ fn opacity(v: f32) -> String {
 /// (animations ignorées, valeurs arrondies). Refuse ce que Valorant ne sait pas dessiner.
 pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
     let mut notes = Vec::new();
-    let layers: Vec<&Layer> = p
+    let owned = p
         .layers
         .iter()
         .filter(|l| l.visible && l.opacity > 0.0)
-        .collect();
+        .map(|l| {
+            l.with_single_color().ok_or_else(|| {
+                format!(
+                    "« {} » a des branches de couleurs différentes : Valorant n'a qu'une couleur.",
+                    l.display_name()
+                )
+            })
+        })
+        .collect::<Result<Vec<Layer>, String>>()?;
+    let layers: Vec<&Layer> = owned.iter().collect();
     let Some(first) = layers.first() else {
         return Err("Ce profil n'a aucun calque visible.".into());
     };

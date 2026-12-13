@@ -254,6 +254,9 @@ pub struct Layer {
     pub visible: bool,
     pub kind: LayerKind,
     pub color: Rgb,
+    /// Couleur propre à chaque branche d'une croix (haut, droite, bas, gauche).
+    /// Absente : toutes les branches prennent `color`.
+    pub arm_colors: Option<[Rgb; 4]>,
     pub opacity: f32,
     /// Épaisseur des branches (croix) ou du trait (cercle / carré).
     pub thickness: f32,
@@ -292,6 +295,7 @@ impl Default for Layer {
             visible: true,
             kind: LayerKind::Cross,
             color: WHITE,
+            arm_colors: None,
             opacity: 1.0,
             thickness: 2.0,
             length: 6.0,
@@ -343,6 +347,54 @@ impl Layer {
             }
         }
         l
+    }
+
+    /// Couleur d'une branche de croix (ou du calque entier pour les autres formes).
+    pub fn arm_color(&self, arm: usize) -> Rgb {
+        match self.arm_colors {
+            Some(c) if self.kind == LayerKind::Cross => c[arm.min(3)],
+            _ => self.color,
+        }
+    }
+
+    /// Le calque avec une seule couleur, si ses branches visibles ont toutes la même
+    /// (pour les jeux qui n'ont qu'une couleur de réticule). `None` sinon.
+    pub fn with_single_color(&self) -> Option<Layer> {
+        let mut l = self.clone();
+        if self.kind == LayerKind::Cross && self.arm_colors.is_some() {
+            let mut colors = (0..4).filter(|&i| self.arms[i]).map(|i| self.arm_color(i));
+            if let Some(c) = colors.next() {
+                if colors.any(|o| o != c) {
+                    return None;
+                }
+                l.color = c;
+            }
+        }
+        l.arm_colors = None;
+        Some(l)
+    }
+
+    /// Sépare une croix en un calque par branche visible, pour régler chacune à part
+    /// (couleur, contour, animation, ordre). Renvoyés du calque du bas à celui du haut :
+    /// la branche du haut est dessinée par-dessus, comme elle apparaît en tête de liste.
+    pub fn split_arms(&self) -> Vec<Layer> {
+        if self.kind != LayerKind::Cross {
+            return vec![self.clone()];
+        }
+        let base = self.display_name();
+        (0..4)
+            .rev()
+            .filter(|&i| self.arms[i])
+            .map(|i| {
+                let mut l = self.clone();
+                l.name = format!("{base} · {}", ARM_NAMES[i].to_lowercase());
+                l.color = self.arm_color(i);
+                l.arm_colors = None;
+                l.arms = [false; 4];
+                l.arms[i] = true;
+                l
+            })
+            .collect()
     }
 
     pub fn display_name(&self) -> String {
@@ -814,6 +866,36 @@ mod tests {
         assert!(c.is_game_window("counter-strike 2"));
         assert!(!c.is_game_window("Discord"));
         assert!(!c.is_game_window(""));
+    }
+
+    #[test]
+    fn arm_colors_reduce_to_one_color_when_they_agree() {
+        let mut l = Layer::new(LayerKind::Cross);
+        l.color = WHITE;
+        l.arm_colors = Some([RED, CYAN, CYAN, CYAN]);
+        assert!(l.with_single_color().is_none());
+        // La branche rouge est cachée : le réticule n'a plus qu'une couleur.
+        l.arms = [false, true, true, true];
+        let one = l.with_single_color().unwrap();
+        assert_eq!((one.color, one.arm_colors), (CYAN, None));
+        let p = Profile {
+            layers: vec![l.clone()],
+            ..Default::default()
+        };
+        // (Valorant n'a pas de croix en T : CS2 sert de témoin.)
+        assert!(crate::cs2::export(&p, 1080).is_ok());
+        l.arms = [true; 4];
+        let p = Profile {
+            layers: vec![l],
+            ..Default::default()
+        };
+        let err = crate::valorant::export(&p).unwrap_err();
+        assert!(err.contains("couleurs différentes"), "{err}");
+        assert!(
+            crate::cs2::export(&p, 1080)
+                .unwrap_err()
+                .contains("couleurs différentes")
+        );
     }
 
     #[test]

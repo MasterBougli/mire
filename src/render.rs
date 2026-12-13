@@ -653,7 +653,9 @@ struct Pen {
     aa: bool,
 }
 
-fn layer_prims(l: &Layer, f: &LayerFx) -> Vec<Prim> {
+/// Formes d'un calque, chacune avec sa branche (0 pour les formes d'un seul tenant),
+/// pour donner à chaque branche d'une croix sa couleur.
+fn layer_prims(l: &Layer, f: &LayerFx) -> Vec<(Prim, usize)> {
     let mut v = Vec::new();
     let t = l.thickness.max(0.1);
     let spread = f.spread;
@@ -671,40 +673,41 @@ fn layer_prims(l: &Layer, f: &LayerFx) -> Vec<Prim> {
                     continue;
                 }
                 let (dx, dy) = (f.arm_dx[i], f.arm_dy[i]);
-                v.push(match i {
+                let rect = match i {
                     0 => Prim::Rect(-h + dx, -gap - len + dy, t, len),
                     1 => Prim::Rect(gap + dx, -h + dy, len, t),
                     2 => Prim::Rect(-h + dx, gap + dy, t, len),
                     _ => Prim::Rect(-gap - len + dx, -h + dy, len, t),
-                });
+                };
+                v.push((rect, i));
             }
         }
         LayerKind::Dot => {
             let d = (l.size + spread).max(0.5);
             if l.round {
-                v.push(Prim::Disc(d / 2.0));
+                v.push((Prim::Disc(d / 2.0), 0));
             } else {
-                v.push(Prim::Rect(-d / 2.0, -d / 2.0, d, d));
+                v.push((Prim::Rect(-d / 2.0, -d / 2.0, d, d), 0));
             }
         }
         LayerKind::Circle => {
             let r = (l.radius + spread).max(0.5);
             if l.filled {
-                v.push(Prim::Disc(r));
+                v.push((Prim::Disc(r), 0));
             } else {
-                v.push(Prim::Ring(r, t, 0.0));
+                v.push((Prim::Ring(r, t, 0.0), 0));
             }
         }
         LayerKind::Square => {
             let d = (l.size + 2.0 * spread).max(0.5);
             let a = -d / 2.0;
             if l.filled || d <= 2.0 * t {
-                v.push(Prim::Rect(a, a, d, d));
+                v.push((Prim::Rect(a, a, d, d), 0));
             } else {
-                v.push(Prim::Rect(a, a, d, t));
-                v.push(Prim::Rect(a, -a - t, d, t));
-                v.push(Prim::Rect(a, a + t, t, d - 2.0 * t));
-                v.push(Prim::Rect(-a - t, a + t, t, d - 2.0 * t));
+                v.push((Prim::Rect(a, a, d, t), 0));
+                v.push((Prim::Rect(a, -a - t, d, t), 0));
+                v.push((Prim::Rect(a, a + t, t, d - 2.0 * t), 0));
+                v.push((Prim::Rect(-a - t, a + t, t, d - 2.0 * t), 0));
             }
         }
         LayerKind::Image => {}
@@ -965,10 +968,9 @@ fn draw_layer(
     if prims.is_empty() {
         return;
     }
-    let color = match f.hue {
-        Some(h) => hsv_to_rgb(h, 1.0, 1.0),
-        None => l.color,
-    };
+    // L'arc-en-ciel colore tout le calque ; sinon chaque branche garde sa couleur.
+    let hue = f.hue.map(|h| hsv_to_rgb(h, 1.0, 1.0));
+    let color_of = |arm: usize| hue.unwrap_or_else(|| l.arm_color(arm));
     let n = pm.width();
 
     // Remplissage opaque dans un calque temporaire, opacité appliquée à la fusion :
@@ -976,11 +978,11 @@ fn draw_layer(
     let Some(mut fill) = Pixmap::new(n, n) else {
         return;
     };
-    let pen = Pen {
-        rgb: color,
-        aa: l.antialias,
-    };
-    for &p in &prims {
+    for &(p, arm) in &prims {
+        let pen = Pen {
+            rgb: color_of(arm),
+            aa: l.antialias,
+        };
         draw_prim(&mut fill, p, pen, ts, snap_at);
     }
 
@@ -991,7 +993,7 @@ fn draw_layer(
                 rgb: l.outline_color,
                 aa: l.antialias,
             };
-            for &p in &prims {
+            for &(p, _) in &prims {
                 draw_prim(&mut out, p.grown(l.outline_thickness), open, ts, snap_at);
             }
             // Le contour n'existe qu'autour des formes, jamais dessous.
@@ -1037,6 +1039,53 @@ fn draw_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BLUE: Rgb = [0, 0, 255];
+
+    fn rgb_at(pm: &Pixmap, x: u32, y: u32) -> Rgb {
+        let p = pm.pixel(x, y).unwrap().demultiply();
+        [p.red(), p.green(), p.blue()]
+    }
+
+    fn colored_cross() -> Layer {
+        let mut l = Layer::new(LayerKind::Cross);
+        l.length = 5.0;
+        l.gap = 3.0;
+        l.thickness = 2.0;
+        l.arm_colors = Some([RED, GREEN, BLUE, WHITE]);
+        l
+    }
+
+    #[test]
+    fn each_arm_gets_its_color() {
+        let mut l = colored_cross();
+        l.outline = false;
+        let pm = render(&[l], None, &mut Default::default());
+        let c = pm.width() / 2;
+        assert_eq!(rgb_at(&pm, c, c - 4), RED, "haut");
+        assert_eq!(rgb_at(&pm, c + 4, c), GREEN, "droite");
+        assert_eq!(rgb_at(&pm, c, c + 4), BLUE, "bas");
+        assert_eq!(rgb_at(&pm, c - 5, c), WHITE, "gauche");
+    }
+
+    #[test]
+    fn a_split_cross_looks_the_same() {
+        let mut cache = Default::default();
+        for arms in [[true; 4], [false, true, true, true]] {
+            let mut l = colored_cross();
+            l.arms = arms;
+            let parts = l.split_arms();
+            assert_eq!(parts.len(), arms.iter().filter(|&&a| a).count());
+            // La branche du haut (ou la première visible) est dessinée en dernier.
+            let top = arms.iter().position(|&a| a).unwrap();
+            assert!(parts.last().unwrap().arms[top]);
+            assert!(parts.iter().all(|p| p.arm_colors.is_none()));
+            let n = canvas_size(std::slice::from_ref(&l));
+            let whole = render_sized(&[l], None, &mut cache, n);
+            let split = render_sized(&parts, None, &mut cache, n);
+            assert!(whole.data() == split.data(), "branches {arms:?}");
+        }
+    }
 
     #[test]
     fn key_trigger_only_reacts_to_its_key() {
