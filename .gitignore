@@ -1,1 +1,3 @@
 /target
+# Chemin local vers mire.exe, propre à chaque machine
+.mcp.json

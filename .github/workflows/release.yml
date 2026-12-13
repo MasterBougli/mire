@@ -1,0 +1,92 @@
+# Publie une release quand on pousse un tag de version (par exemple v1.1.0) :
+# compile Mire sous Windows, lance les tests, puis joint l'exécutable à la release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag existant à (re)publier, par exemple v1.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Rust stable
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Le tag correspond à la version de Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:TAG) {
+            throw "Le tag $env:TAG ne correspond pas à la version v$version de Cargo.toml."
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Compilation
+        run: cargo build --release --locked
+
+      - name: Paquet
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, pkg | Out-Null
+          Copy-Item target/release/mire.exe pkg/mire.exe
+          Copy-Item README.md pkg/README.md
+          Copy-Item target/release/mire.exe dist/mire.exe
+          Compress-Archive -Path pkg/* -DestinationPath "dist/Mire-$env:VERSION-windows-x64.zip"
+          $sums = Get-ChildItem dist -File | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          }
+          $sums | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Release
+        shell: pwsh
+        run: |
+          $notes = @"
+          Réticule en overlay pour Windows 10 et 11 (64 bits).
+
+          **Installation** : télécharge ``mire.exe`` et lance-le. Mire se range près de l'horloge ;
+          ``Ctrl + Alt + O`` ouvre les réglages. Rien à installer.
+
+          L'exécutable n'est pas signé : Windows SmartScreen peut afficher « Windows a protégé votre
+          ordinateur ». Clique sur « Informations complémentaires » puis « Exécuter quand même ».
+          ``SHA256SUMS.txt`` permet de vérifier que le fichier téléchargé est intact.
+
+          Vérifie que les overlays de réticule sont autorisés dans ton jeu avant de jouer en compétitif.
+          "@
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG (Get-ChildItem dist -File).FullName --clobber
+          } else {
+            gh release create $env:TAG (Get-ChildItem dist -File).FullName `
+              --title "Mire $env:VERSION" --notes $notes --generate-notes --verify-tag
+          }
+          exit $LASTEXITCODE

@@ -73,9 +73,15 @@ trait LayerExt {
     fn curve(self, c: Curve) -> Layer;
     fn delay(self, ms: f32) -> Layer;
     fn arm_shift(self, dx: [f32; 4], dy: [f32; 4]) -> Layer;
+    fn at(self, x: f32, y: f32) -> Layer;
 }
 
 impl LayerExt for Layer {
+    fn at(mut self, x: f32, y: f32) -> Layer {
+        self.offset_x = x;
+        self.offset_y = y;
+        self
+    }
     fn curve(mut self, c: Curve) -> Layer {
         self.anim.curve = c;
         self
@@ -504,6 +510,109 @@ pub fn all() -> Vec<Preset> {
                     .named("Point de recul")
                     .moving(LeftHeld, 0.0, -9.0, 380.0, 320.0)
                     .curve(Curve::Bounce),
+            ],
+        ),
+        p(
+            "Recul : paliers",
+            vec![
+                cross(4.0, 2.0, 3.0, GREEN),
+                cross(2.0, 2.0, 0.0, GREEN)
+                    .named("Palier 120")
+                    .arms([false, true, false, true])
+                    .at(0.0, -11.0)
+                    .anim(Appear, LeftHeld, 100.0, 60.0, 150.0)
+                    .delay(120.0),
+                cross(2.0, 2.0, 0.0, GREEN)
+                    .named("Palier 300")
+                    .arms([false, true, false, true])
+                    .at(0.0, -15.0)
+                    .anim(Appear, LeftHeld, 100.0, 60.0, 150.0)
+                    .delay(300.0),
+                cross(2.0, 2.0, 0.0, GREEN)
+                    .named("Palier 480")
+                    .arms([false, true, false, true])
+                    .at(0.0, -19.0)
+                    .anim(Appear, LeftHeld, 100.0, 60.0, 150.0)
+                    .delay(480.0),
+                dot(2.0, GREEN),
+            ],
+        ),
+        p(
+            "Recul : jauge",
+            vec![
+                cross(5.0, 2.0, 3.0, WHITE),
+                dot(2.0, WHITE),
+                cross(16.0, 2.0, 0.0, YELLOW)
+                    .named("Fond de jauge")
+                    .arms([true, false, false, false])
+                    .at(14.0, 8.0)
+                    .opacity(0.25)
+                    .no_outline(),
+                cross(1.0, 2.0, 0.0, YELLOW)
+                    .named("Jauge de tir")
+                    .arms([true, false, false, false])
+                    .at(14.0, 8.0)
+                    .per_arm(LeftHeld, [0.0; 4], [15.0, 0.0, 0.0, 0.0], 1500.0, 300.0)
+                    .curve(Curve::Linear),
+            ],
+        ),
+        p(
+            "Recul : cercle qui s'ouvre",
+            vec![
+                circle(4.0, 1.5, CYAN)
+                    .named("Cercle (s'ouvre au tir)")
+                    .anim(Spread, LeftHeld, 6.0, 180.0, 260.0)
+                    .curve(Curve::Snap),
+                dot(2.0, CYAN),
+            ],
+        ),
+        p(
+            "Recul : T levé",
+            vec![
+                cross(6.0, 2.0, 3.0, WHITE)
+                    .named("T (barre qui se lève)")
+                    .arms([false, true, true, true])
+                    .per_arm(LeftHeld, [0.0, 0.0, 6.0, 0.0], [0.0; 4], 380.0, 220.0)
+                    .arm_shift([0.0; 4], [0.0, -6.0, 0.0, -6.0]),
+                dot(2.0, RED),
+            ],
+        ),
+        p(
+            "Recul : traînée",
+            vec![
+                cross(5.0, 2.0, 3.0, GREEN)
+                    .named("Croix sans branche haute")
+                    .arms([false, true, true, true]),
+                dot(2.0, GREEN)
+                    .named("Traînée")
+                    .opacity(0.3)
+                    .no_outline()
+                    .moving(LeftHeld, 0.0, -15.0, 400.0, 200.0)
+                    .delay(180.0),
+                dot(2.0, GREEN)
+                    .named("Traînée")
+                    .opacity(0.55)
+                    .no_outline()
+                    .moving(LeftHeld, 0.0, -10.0, 400.0, 200.0)
+                    .delay(90.0),
+                dot(2.0, GREEN)
+                    .named("Traînée")
+                    .opacity(0.8)
+                    .no_outline()
+                    .moving(LeftHeld, 0.0, -5.0, 400.0, 200.0)
+                    .delay(0.0),
+                dot(2.0, GREEN),
+            ],
+        ),
+        p(
+            "Recul + visée",
+            vec![
+                cross(6.0, 2.0, 7.0, WHITE)
+                    .named("Croix (se resserre en visant)")
+                    .per_arm(RightHeld, [-3.0; 4], [0.0; 4], 150.0, 150.0),
+                dot(2.0, RED)
+                    .named("Point de recul (au tir)")
+                    .moving(LeftHeld, 0.0, -5.0, 450.0, 200.0),
             ],
         ),
     ]

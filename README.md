@@ -8,6 +8,17 @@ arrivent par Raw Input, l'API standard de Windows.
 Les règles de chaque jeu restent les tiennes : vérifie que les overlays de réticule y
 sont autorisés avant de jouer en compétitif.
 
+## Télécharger
+
+La dernière version est dans les
+[Releases](https://github.com/MasterBougli/mire/releases/latest) : télécharge
+`mire.exe` et lance-le, il n'y a rien à installer. Mire se range près de l'horloge et
+`Ctrl + Alt + O` ouvre les réglages.
+
+L'exécutable n'est pas signé : Windows SmartScreen peut afficher « Windows a protégé
+votre ordinateur ». Clique sur « Informations complémentaires » puis « Exécuter quand
+même ».
+
 ## Compiler et lancer
 
 ```powershell
@@ -36,7 +47,13 @@ On passe d'un mode à l'autre dans **Options › Fichier de configuration**.
 
 ## Serveur MCP
 
-`.mcp.json` déclare le serveur pour Claude Code. Quand l'overlay tourne, c'est lui qui
+Pour l'ajouter à Claude Code :
+
+```powershell
+claude mcp add mire -- "C:\chemin\vers\mire.exe" --mcp
+```
+
+Quand l'overlay tourne, c'est lui qui
 écrit le fichier de configuration : le serveur lui envoie les changements par message.
 Un programme lancé depuis une application empaquetée (comme l'app Claude) ne voit
 qu'une copie privée de `%APPDATA%`.
@@ -79,3 +96,16 @@ de limiter les faux positifs des antivirus et l'avertissement SmartScreen.
 
 L'exécutable embarque déjà ses informations de version (nom, description, version), ce
 qui aide aussi à le faire reconnaître.
+
+## Publier une version
+
+1. Change `version` dans `Cargo.toml` (par exemple `1.2.0`) et commite.
+2. Crée et pousse le tag correspondant :
+
+   ```powershell
+   git tag v1.2.0
+   git push origin v1.2.0
+   ```
+
+Le workflow `.github/workflows/release.yml` compile Mire sous Windows, lance les tests et
+publie la release avec `mire.exe`, une archive zip et les sommes SHA-256.
