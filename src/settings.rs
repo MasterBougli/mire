@@ -4,10 +4,11 @@
 //! l'overlay, qui se met à jour instantanément : on voit le résultat en jeu en direct.
 
 use crate::config::*;
+use crate::i18n::{self, Lang, t, tf};
 use crate::presets::{self, Preset};
 use crate::render::{self, Animator, ImageCache, Input};
 use crate::uictl::{self, UiRequest, UiResponse};
-use crate::{icon, update, valorant, win};
+use crate::{backup, changelog, icon, update, valorant, win};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, ColorImage, CornerRadius, FontFamily, FontId, Key,
     KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -43,6 +44,21 @@ const SAVE_EVERY: Duration = Duration::from_millis(200);
 const PUSH_EVERY: Duration = Duration::from_millis(30);
 /// Nombre d'étapes gardées pour Annuler.
 const UNDO_LIMIT: usize = 100;
+/// Nouvelle recherche de mise à jour tant que la fenêtre reste ouverte.
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Pendant une longue séance, une sauvegarde automatique au plus à cet intervalle.
+const BACKUP_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Réticules proposés par l'assistant du premier lancement.
+const WIZARD_PRESETS: [&str; 8] = [
+    "Classique + point",
+    "Classique",
+    "Point",
+    "Croix en T",
+    "Cercle + point",
+    "Chevron",
+    "Néon",
+    "Recul simulé",
+];
 
 fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
@@ -274,7 +290,7 @@ fn color_button(ui: &mut Ui, rgb: &mut Rgb) {
 fn swatches(ui: &mut Ui, rgb: &mut Rgb) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        for sw in SWATCHES {
+        for sw in PALETTE.with(|p| p.get()).colors() {
             let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::same(4), c32(sw));
@@ -418,10 +434,10 @@ impl HotkeyField {
     ];
     fn label(self) -> &'static str {
         match self {
-            HotkeyField::Toggle => "Afficher / masquer le réticule",
-            HotkeyField::Next => "Profil suivant",
-            HotkeyField::Prev => "Profil précédent",
-            HotkeyField::Open => "Ouvrir les réglages",
+            HotkeyField::Toggle => t("Afficher / masquer le réticule"),
+            HotkeyField::Next => t("Profil suivant"),
+            HotkeyField::Prev => t("Profil précédent"),
+            HotkeyField::Open => t("Ouvrir les réglages"),
         }
     }
     fn slot(self, h: &mut Hotkeys) -> &mut Option<Hotkey> {
@@ -456,7 +472,7 @@ struct BgImage {
 }
 
 fn load_bg_image(path: &str) -> Result<ColorImage, String> {
-    let img = image::open(path).map_err(|e| format!("image illisible ({e})"))?;
+    let img = image::open(path).map_err(|e| tf("image illisible ({})", &[&e]))?;
     // Au-delà, la carte graphique peut refuser la texture : on réduit (la taille
     // d'affichage reste celle d'origine).
     let img = if img.width().max(img.height()) > 4096 {
@@ -537,7 +553,26 @@ pub struct App {
     /// Touche d'arme en cours de saisie (index dans la liste).
     weapon_capture: Option<usize>,
     update: Arc<Mutex<UpdateState>>,
+    last_update_check: Instant,
+    /// Images pendant lesquelles un défilement demandé par un clic reste imposé.
+    scroll_hold: u8,
     bg: Option<BgImage>,
+    /// Autres calques sélectionnés en plus de `selected` (Ctrl + clic, Maj + clic).
+    multi: Vec<usize>,
+    /// Recherche dans la liste des profils.
+    profile_search: String,
+    /// Dossiers de profils repliés.
+    collapsed_folders: Vec<String>,
+    /// Sauvegardes automatiques (relues à la demande).
+    backups: Option<Vec<backup::Backup>>,
+    last_backup: Instant,
+    dialog: Dialog,
+    /// La fenêtre du dessus a été ouverte pour une capture du serveur MCP.
+    dialog_from_job: bool,
+    /// Réticule choisi dans l'assistant.
+    wizard_pick: Option<usize>,
+    /// Langue appliquée (pour suivre un changement dans les options).
+    lang: Lang,
 }
 
 /// Capture de la fenêtre demandée par le serveur MCP.
@@ -548,9 +583,33 @@ struct UiJob {
     done: Arc<AtomicBool>,
 }
 
+/// Temps laissé à une fenêtre (nouveautés, assistant) pour finir d'apparaître avant
+/// une capture.
+const DIALOG_FADE: Duration = Duration::from_millis(400);
+
 thread_local! {
     /// Force l'ouverture de toutes les sections (capture « tout déplié »).
     static FORCE_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// Palette des pastilles de couleur (option « Couleurs »).
+    static PALETTE: Cell<Palette> = const { Cell::new(Palette::Standard) };
+    /// Une touche d'animation est en cours de saisie : les raccourcis de l'éditeur attendent.
+    static KEY_CAPTURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Fenêtre affichée par-dessus les réglages.
+#[derive(Clone, PartialEq)]
+enum Dialog {
+    None,
+    /// Nouveautés (après une mise à jour, ou à la demande).
+    News {
+        entries: Vec<changelog::Entry>,
+        after_update: bool,
+    },
+    /// Assistant de démarrage : étape en cours, et s'il s'agit du tout premier lancement.
+    Wizard {
+        step: usize,
+        first_run: bool,
+    },
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {
@@ -562,6 +621,8 @@ pub fn run() {
         win::focus_window(win::find_settings());
         return;
     }
+    // La langue d'abord : le titre de la fenêtre en dépend.
+    i18n::set(Config::load().options.language);
     let icon = egui::IconData {
         rgba: icon::icon_rgba(64),
         width: 64,
@@ -569,7 +630,7 @@ pub fn run() {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(win::SETTINGS_TITLE)
+            .with_title(win::settings_title())
             .with_inner_size([1340.0, 860.0])
             .with_min_inner_size([1140.0, 700.0])
             .with_icon(Arc::new(icon)),
@@ -589,6 +650,26 @@ impl App {
         if !Config::path().exists() {
             let _ = cfg.save();
         }
+        i18n::set(cfg.options.language);
+        PALETTE.with(|p| p.set(cfg.options.palette));
+        // L'état d'avant cette séance de réglages est gardé de côté.
+        if cfg.options.backups {
+            let _ = backup::snapshot(&cfg);
+        }
+        let dialog = if !cfg.options.onboarded {
+            Dialog::Wizard {
+                step: 0,
+                first_run: true,
+            }
+        } else if cfg.options.last_seen_version != update::current_version() {
+            Dialog::News {
+                entries: changelog::since(&cfg.options.last_seen_version),
+                after_update: true,
+            }
+        } else {
+            Dialog::None
+        };
+        let show_update = std::env::args().any(|a| a == "--show-update");
 
         // Surveille le fichier : l'overlay peut changer le profil actif ou la visibilité.
         // Surveille aussi les demandes de capture du serveur MCP.
@@ -627,13 +708,18 @@ impl App {
         );
 
         let check = cfg.options.check_updates;
-        let app = Self {
+        let lang = cfg.options.language;
+        let mut app = Self {
             saved: cfg.clone(),
             pushed: cfg.clone(),
             hist_base: cfg.clone(),
             cfg,
             last_save: Instant::now(),
-            page: Page::Editor,
+            page: if show_update {
+                Page::Options
+            } else {
+                Page::Editor
+            },
             selected: 0,
             animator: Animator::default(),
             last_frame: Instant::now(),
@@ -653,7 +739,7 @@ impl App {
             confirm_delete: false,
             ui_flag,
             ui_job: None,
-            scroll_to: None,
+            scroll_to: show_update.then_some(f32::MAX),
             scroll_max: f32::MAX,
             open_add_menu: false,
             last_push: Instant::now(),
@@ -669,7 +755,18 @@ impl App {
             new_game: String::new(),
             weapon_capture: None,
             update: Arc::new(Mutex::new(UpdateState::Idle)),
+            last_update_check: Instant::now(),
+            scroll_hold: if show_update { 3 } else { 0 },
             bg: None,
+            multi: Vec::new(),
+            profile_search: String::new(),
+            collapsed_folders: Vec::new(),
+            backups: None,
+            last_backup: Instant::now(),
+            dialog,
+            dialog_from_job: false,
+            wizard_pick: None,
+            lang,
         };
         if check {
             app.check_updates(&cc.egui_ctx);
@@ -689,7 +786,8 @@ impl App {
         }
     }
 
-    fn check_updates(&self, ctx: &egui::Context) {
+    fn check_updates(&mut self, ctx: &egui::Context) {
+        self.last_update_check = Instant::now();
         if matches!(
             self.update_state(),
             UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Done
@@ -725,7 +823,7 @@ impl App {
                     std::process::Command::new(&exe)
                         .arg("--after-update")
                         .spawn()
-                        .map_err(|e| format!("relance impossible ({e})"))?;
+                        .map_err(|e| tf("relance impossible ({})", &[&e]))?;
                     Ok(())
                 });
             match r {
@@ -744,8 +842,8 @@ impl App {
 
     fn pick_bg_image(&mut self) {
         let picked = rfd::FileDialog::new()
-            .set_title("Image de fond de l'aperçu")
-            .add_filter("Images", &["png", "jpg", "jpeg"])
+            .set_title(t("Image de fond de l'aperçu"))
+            .add_filter(t("Images"), &["png", "jpg", "jpeg"])
             .pick_file();
         if let Some(path) = picked {
             self.cfg.options.preview_image = path.display().to_string();
@@ -787,8 +885,137 @@ impl App {
             self.cfg.active = i;
             let n = self.cfg.profile().layers.len();
             self.selected = self.selected.min(n.saturating_sub(1));
+            self.multi.clear();
             self.animator.reset();
             self.confirm_delete = false;
+        }
+    }
+
+    // --- Sélection de plusieurs calques ---------------------------------------
+
+    /// Calques sélectionnés (index croissants), le calque principal compris.
+    fn selection(&self) -> Vec<usize> {
+        let n = self.cfg.profile().layers.len();
+        let mut v: Vec<usize> = self.multi.iter().copied().filter(|&i| i < n).collect();
+        if self.selected < n && !v.contains(&self.selected) {
+            v.push(self.selected);
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Clic sur un calque : seul, avec Ctrl (ajoute ou retire) ou avec Maj (plage).
+    fn click_layer(&mut self, i: usize, ctrl: bool, shift: bool) {
+        if shift {
+            let (a, b) = (self.selected.min(i), self.selected.max(i));
+            self.multi = (a..=b).collect();
+        } else if ctrl {
+            let mut sel = self.selection();
+            match sel.iter().position(|&x| x == i) {
+                Some(p) if sel.len() > 1 => {
+                    sel.remove(p);
+                    if self.selected == i {
+                        self.selected = *sel.last().unwrap_or(&0);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    sel.push(i);
+                    self.selected = i;
+                }
+            }
+            self.multi = sel;
+        } else {
+            self.selected = i;
+            self.multi.clear();
+        }
+    }
+
+    /// Monte ou descend d'un cran tous les calques sélectionnés, en bloc.
+    fn move_selection(&mut self, up: bool) {
+        let mut sel = self.selection();
+        let primary = sel.iter().position(|&i| i == self.selected);
+        let layers = &mut self.cfg.profile_mut().layers;
+        let n = layers.len();
+        let order: Vec<usize> = if up {
+            (0..sel.len()).rev().collect()
+        } else {
+            (0..sel.len()).collect()
+        };
+        for k in order {
+            let i = sel[k];
+            let to = if up { i + 1 } else { i.wrapping_sub(1) };
+            if to < n && !sel.contains(&to) {
+                layers.swap(i, to);
+                sel[k] = to;
+            }
+        }
+        if let Some(p) = primary {
+            self.selected = sel[p];
+        }
+        self.multi = if sel.len() > 1 { sel } else { Vec::new() };
+        self.animator.reset();
+    }
+
+    fn duplicate_selection(&mut self) {
+        let sel = self.selection();
+        let layers = &mut self.cfg.profile_mut().layers;
+        let mut copies = Vec::new();
+        // Du haut vers le bas : les index encore à traiter ne bougent pas.
+        for &i in sel.iter().rev() {
+            let mut copy = layers[i].clone();
+            copy.name = tf("{} (copie)", &[&copy.display_name()]);
+            layers.insert(i + 1, copy);
+            // Chaque copie déjà placée au-dessus est décalée d'un cran par celle-ci.
+            for c in copies.iter_mut() {
+                *c += 1;
+            }
+            copies.push(i + 1);
+        }
+        copies.sort_unstable();
+        self.selected = copies.last().copied().unwrap_or(0);
+        self.multi = if copies.len() > 1 { copies } else { Vec::new() };
+        self.animator.reset();
+    }
+
+    fn delete_selection(&mut self) {
+        let sel = self.selection();
+        let layers = &mut self.cfg.profile_mut().layers;
+        for &i in sel.iter().rev() {
+            layers.remove(i);
+        }
+        let first = sel.first().copied().unwrap_or(0);
+        self.selected = first.min(layers.len().saturating_sub(1));
+        self.multi.clear();
+        self.animator.reset();
+    }
+
+    /// Raccourcis de l'éditeur : Suppr, Ctrl+D (dupliquer), Ctrl+A (tout sélectionner).
+    fn editor_shortcuts(&mut self, ctx: &egui::Context, capturing_key: bool) {
+        if self.page != Page::Editor
+            || self.dialog != Dialog::None
+            || capturing_key
+            || ctx.egui_wants_keyboard_input()
+            || self.cfg.profile().layers.is_empty()
+        {
+            return;
+        }
+        let dup = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
+        let all = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
+        let (del, dup, all) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Delete),
+                i.consume_shortcut(&dup),
+                i.consume_shortcut(&all),
+            )
+        });
+        if del {
+            self.delete_selection();
+        } else if dup {
+            self.duplicate_selection();
+        } else if all {
+            self.multi = (0..self.cfg.profile().layers.len()).collect();
         }
     }
 
@@ -806,6 +1033,9 @@ impl App {
             // Aucune modification locale en attente : on reprend tout le fichier
             // (changement fait par l'overlay ou par le serveur MCP).
             let layers_changed = disk.profile().layers.len() != self.cfg.profile().layers.len();
+            if layers_changed || disk.active != self.cfg.active {
+                self.multi.clear();
+            }
             self.cfg = disk.clone();
             self.pushed = disk.clone();
             self.hist_base = disk.clone();
@@ -822,8 +1052,10 @@ impl App {
             self.set_active(disk.active);
         }
         self.cfg.options.visible = disk.options.visible;
+        self.cfg.options.update_seen = disk.options.update_seen.clone();
         self.saved.active = self.cfg.active;
         self.saved.options.visible = self.cfg.options.visible;
+        self.saved.options.update_seen = disk.options.update_seen;
         // Changement venu de l'overlay (raccourci) : pas une étape à annuler.
         self.hist_base.active = self.cfg.active;
         self.hist_base.options.visible = self.cfg.options.visible;
@@ -840,7 +1072,7 @@ impl App {
             match bytes.map(|b| serde_json::from_slice::<UiRequest>(&b)) {
                 Ok(Ok(req)) => self.start_ui_job(req),
                 Ok(Err(e)) => write_ui_response(&UiResponse {
-                    error: format!("demande illisible : {e}"),
+                    error: tf("demande illisible : {}", &[&e]),
                     ..Default::default()
                 }),
                 Err(_) => {}
@@ -853,6 +1085,11 @@ impl App {
         FORCE_OPEN.with(|f| f.set(job.req.expand_all));
         ctx.request_repaint();
         if job.frames > 0 {
+            // Une fenêtre ouverte pour la capture apparaît en fondu : on attend la fin.
+            let fading = self.dialog_from_job && job.started.elapsed() < DIALOG_FADE;
+            if job.frames == 1 && fading {
+                return;
+            }
             // Quelques images pour que la mise en page se stabilise, puis capture.
             job.frames -= 1;
             if job.frames == 0 {
@@ -870,9 +1107,19 @@ impl App {
             if timed_out && !job.done.load(Ordering::SeqCst) {
                 write_ui_response(&UiResponse {
                     id: job.req.id,
-                    error: "la capture n'a pas abouti (fenêtre réduite ?)".into(),
+                    error: t("la capture n'a pas abouti (fenêtre réduite ?)").into(),
                     ..Default::default()
                 });
+            }
+            if !job.req.select_layers.is_empty() {
+                self.multi.clear();
+            }
+            if !job.req.search.is_empty() {
+                self.profile_search.clear();
+            }
+            if std::mem::take(&mut self.dialog_from_job) {
+                self.dialog = Dialog::None;
+                self.wizard_pick = None;
             }
             self.ui_job = None;
             self.scroll_to = None;
@@ -901,6 +1148,38 @@ impl App {
         self.scroll_to = Some(req.scroll.max(0.0));
         self.open_add_menu = req.open_add_menu;
         self.confirm_delete = false;
+        if !req.select_layers.is_empty() {
+            let n = self.cfg.profile().layers.len();
+            self.multi = req
+                .select_layers
+                .iter()
+                .copied()
+                .filter(|&i| i < n)
+                .collect();
+            if let Some(&top) = self.multi.iter().max() {
+                self.selected = top;
+            }
+        }
+        self.profile_search = req.search.clone();
+        match req.dialog.as_str() {
+            "news" => {
+                self.dialog = Dialog::News {
+                    entries: changelog::entries(),
+                    after_update: false,
+                };
+                self.dialog_from_job = true;
+            }
+            "wizard" => {
+                self.dialog = Dialog::Wizard {
+                    step: req.wizard_step.min(2),
+                    first_run: false,
+                };
+                self.dialog_from_job = true;
+            }
+            // Ferme la fenêtre du dessus, comme l'aurait fait un clic sur son bouton.
+            "none" => self.close_dialog(),
+            _ => {}
+        }
         self.ui_job = Some(UiJob {
             req,
             frames: 6,
@@ -914,7 +1193,34 @@ impl App {
             self.host_ok = win::host_running();
             self.last_host_check = Instant::now();
         }
+        // Fenêtre laissée ouverte longtemps : on redemande de temps en temps.
+        if self.cfg.options.check_updates && self.last_update_check.elapsed() >= UPDATE_EVERY {
+            self.check_updates(ctx);
+        }
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// Applique un changement de langue (options, annulation, autre fenêtre).
+    fn apply_language(&mut self, ctx: &egui::Context) {
+        if self.cfg.options.language == self.lang {
+            return;
+        }
+        self.lang = self.cfg.options.language;
+        i18n::set(self.lang);
+        // Les réticules fournis nomment leurs calques dans la langue de l'interface.
+        self.presets = presets::all();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(win::settings_title().into()));
+        if let Dialog::News {
+            entries,
+            after_update,
+        } = &mut self.dialog
+        {
+            *entries = if *after_update {
+                changelog::since(&self.cfg.options.last_seen_version)
+            } else {
+                changelog::entries()
+            };
+        }
     }
 
     /// Pendant un réglage, l'overlay reçoit un aperçu en direct par message (sans
@@ -937,8 +1243,15 @@ impl App {
                     self.saved = self.cfg.clone();
                     self.pushed = self.cfg.clone();
                     win::post_host(win::WM_MIRE_RELOAD, 0);
+                    // Longue séance : une sauvegarde automatique de temps en temps.
+                    if self.cfg.options.backups && self.last_backup.elapsed() >= BACKUP_EVERY {
+                        self.last_backup = Instant::now();
+                        if backup::snapshot(&self.cfg) == Ok(true) {
+                            self.backups = None;
+                        }
+                    }
                 }
-                Err(e) => self.notify(format!("Enregistrement impossible : {e}"), false),
+                Err(e) => self.notify(tf("Enregistrement impossible : {}", &[&e]), false),
             }
             self.last_save = Instant::now();
         } else {
@@ -973,15 +1286,16 @@ impl App {
     }
 
     fn restore(&mut self, mut c: Config) {
-        // L'affichage de l'aperçu (zoom, fond) ne fait pas partie de l'historique.
-        c.options.preview_bg = self.cfg.options.preview_bg;
-        c.options.preview_zoom = self.cfg.options.preview_zoom;
+        // L'affichage de l'aperçu (zoom, fond) et le suivi des versions ne font pas
+        // partie de l'historique.
+        keep_session_state(&mut c, &self.cfg);
         c.sanitize();
         self.cfg = c;
         self.hist_base = self.cfg.clone();
         self.hist_time = Instant::now() - Duration::from_secs(10);
         let n = self.cfg.profile().layers.len();
         self.selected = self.selected.min(n.saturating_sub(1));
+        self.multi.clear();
         self.animator.reset();
         self.confirm_delete = false;
     }
@@ -1012,7 +1326,8 @@ impl App {
 
     fn history_shortcuts(&mut self, ctx: &egui::Context) {
         // Dans un champ texte, Ctrl+Z reste celui du champ.
-        if self.capture.is_some() || ctx.egui_wants_keyboard_input() {
+        if self.capture.is_some() || self.dialog != Dialog::None || ctx.egui_wants_keyboard_input()
+        {
             return;
         }
         let redo_a = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
@@ -1106,11 +1421,17 @@ impl App {
                 let name = p.name.clone();
                 let code = self.code_input.trim();
                 let mut msg = if code.starts_with("MIRE1:") {
-                    format!("Profil « {name} » importé.")
+                    tf("Profil « {} » importé.", &[&name])
                 } else if crate::cs2::is_code(code) {
-                    format!("Profil « {name} » créé depuis le code CS2 (réticule au repos).")
+                    tf(
+                        "Profil « {} » créé depuis le code CS2 (réticule au repos).",
+                        &[&name],
+                    )
                 } else {
-                    format!("Profil « {name} » créé depuis le code Valorant (réticule au repos).")
+                    tf(
+                        "Profil « {} » créé depuis le code Valorant (réticule au repos).",
+                        &[&name],
+                    )
                 };
                 for n in notes {
                     msg.push(' ');
@@ -1142,15 +1463,15 @@ impl App {
             .collect();
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{}.png", name.trim()))
-            .add_filter("Image PNG", &["png"])
+            .add_filter(t("Image PNG"), &["png"])
             .save_file()
         else {
             return;
         };
         let pm = render::render(&self.cfg.profile().layers, None, &mut self.images);
         match pm.save_png(&path) {
-            Ok(()) => self.notify("Image exportée", true),
-            Err(e) => self.notify(format!("Export impossible : {e}"), false),
+            Ok(()) => self.notify(t("Image exportée"), true),
+            Err(e) => self.notify(tf("Export impossible : {}", &[&e]), false),
         }
     }
 
@@ -1193,15 +1514,7 @@ impl App {
                 pm.data(),
             );
             let tex = ctx.load_texture(format!("preset-{i}"), img, TextureOptions::NEAREST);
-            let still: Vec<Layer> = p
-                .layers
-                .iter()
-                .cloned()
-                .map(|mut l| {
-                    l.anim.effect = Effect::None;
-                    l
-                })
-                .collect();
+            let still: Vec<Layer> = p.layers.iter().map(|l| l.still()).collect();
             self.thumbs.push(Thumb {
                 tex,
                 size: pm.width() as f32,
@@ -1222,18 +1535,18 @@ impl App {
                     .size(19.0)
                     .color(Color32::WHITE),
             );
-            ui.label(RichText::new("Réticule overlay").color(DIM));
+            ui.label(RichText::new(t("Réticule overlay")).color(DIM));
             ui.add_space(14.0);
             if ui
-                .add_enabled(!self.undo.is_empty(), Button::new("Annuler"))
-                .on_hover_text("Annuler la dernière modification (Ctrl+Z)")
+                .add_enabled(!self.undo.is_empty(), Button::new(t("Annuler")))
+                .on_hover_text(t("Annuler la dernière modification (Ctrl+Z)"))
                 .clicked()
             {
                 self.undo();
             }
             if ui
-                .add_enabled(!self.redo.is_empty(), Button::new("Rétablir"))
-                .on_hover_text("Rétablir (Ctrl+Y)")
+                .add_enabled(!self.redo.is_empty(), Button::new(t("Rétablir")))
+                .on_hover_text(t("Rétablir (Ctrl+Y)"))
                 .clicked()
             {
                 self.redo();
@@ -1241,20 +1554,20 @@ impl App {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.host_ok {
-                    ui.label(RichText::new("● Overlay actif").color(ACCENT));
+                    ui.label(RichText::new(t("● Overlay actif")).color(ACCENT));
                 } else {
-                    if ui.button("Démarrer l'overlay").clicked() {
+                    if ui.button(t("Démarrer l'overlay")).clicked() {
                         win::spawn_self("--no-settings");
                         self.last_host_check = Instant::now() - Duration::from_millis(700);
                     }
-                    ui.label(RichText::new("● Overlay arrêté").color(DANGER));
+                    ui.label(RichText::new(t("● Overlay arrêté")).color(DANGER));
                 }
                 ui.add_space(16.0);
                 let mut vis = self.cfg.options.visible;
                 if toggle(ui, &mut vis).changed() {
                     self.cfg.options.visible = vis;
                 }
-                ui.label("Réticule affiché");
+                ui.label(t("Réticule affiché"));
                 ui.add_space(16.0);
 
                 let active = self.cfg.active;
@@ -1263,7 +1576,17 @@ impl App {
                     .width(180.0)
                     .selected_text(self.cfg.profile().name.clone())
                     .show_ui(ui, |ui| {
-                        for (i, p) in self.cfg.profiles.iter().enumerate() {
+                        // Même ordre que la page Profils : dossier par dossier.
+                        let mut last = String::new();
+                        for i in self.cfg.display_order() {
+                            let p = &self.cfg.profiles[i];
+                            let folder = p.folder.trim();
+                            if folder != last {
+                                last = folder.to_string();
+                                if !folder.is_empty() {
+                                    ui.label(RichText::new(folder).size(11.5).color(DIM));
+                                }
+                            }
                             if ui.selectable_label(i == active, p.name.as_str()).clicked() {
                                 chosen = Some(i);
                             }
@@ -1272,18 +1595,18 @@ impl App {
                 if let Some(i) = chosen {
                     self.set_active(i);
                 }
-                ui.label(RichText::new("Profil").color(DIM));
+                ui.label(RichText::new(t("Profil")).color(DIM));
             });
         });
     }
 
     fn nav(&mut self, ui: &mut Ui) {
         let pages = [
-            (Page::Editor, "✎", "Éditeur"),
-            (Page::Library, "▦", "Bibliothèque"),
-            (Page::Profiles, "☰", "Profils"),
-            (Page::Position, "✥", "Position"),
-            (Page::Options, "⚙", "Options"),
+            (Page::Editor, "✎", t("Éditeur")),
+            (Page::Library, "▦", t("Bibliothèque")),
+            (Page::Profiles, "☰", t("Profils")),
+            (Page::Position, "✥", t("Position")),
+            (Page::Options, "⚙", t("Options")),
         ];
         for (page, icon, label) in pages {
             let selected = self.page == page;
@@ -1339,22 +1662,23 @@ impl App {
                 if ui
                     .add(
                         Button::new(
-                            RichText::new(format!("⬆ Version {} disponible", rel.version))
+                            RichText::new(tf("⬆ Version {} disponible", &[&rel.version]))
                                 .size(11.5)
                                 .color(ACCENT),
                         )
                         .frame(false),
                     )
-                    .on_hover_text("Voir dans Options › Mises à jour")
+                    .on_hover_text(t("Voir dans Options › Mises à jour"))
                     .clicked()
                 {
                     self.page = Page::Options;
                     self.scroll_to = Some(f32::MAX);
+                    self.scroll_hold = 3;
                 }
             }
             if let Some(h) = self.cfg.options.hotkeys.toggle {
                 ui.label(
-                    RichText::new(format!("{} : afficher / masquer", h.label()))
+                    RichText::new(tf("{} : afficher / masquer", &[&h.label()]))
                         .size(11.5)
                         .color(DIM),
                 );
@@ -1395,9 +1719,9 @@ impl App {
     fn layers_panel(&mut self, ui: &mut Ui) {
         let mut add: Option<LayerKind> = None;
         ui.horizontal(|ui| {
-            title(ui, "Calques");
+            title(ui, t("Calques"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let menu = ui.menu_button(RichText::new("+ Ajouter").color(ACCENT), |ui| {
+                let menu = ui.menu_button(RichText::new(t("+ Ajouter")).color(ACCENT), |ui| {
                     for k in LayerKind::ALL {
                         if ui.button(k.label()).clicked() {
                             add = Some(k);
@@ -1417,14 +1741,19 @@ impl App {
             let layers = &mut self.cfg.profile_mut().layers;
             layers.push(Layer::new(k));
             self.selected = layers.len() - 1;
+            self.multi.clear();
         }
         hint(
             ui,
-            "Le calque du haut est dessiné par-dessus les autres. Glisse une rangée pour la déplacer.",
+            t(
+                "Le calque du haut est dessiné par-dessus les autres. Glisse une rangée pour la déplacer. \
+             Ctrl + clic ou Maj + clic : plusieurs calques à la fois.",
+            ),
         );
         ui.add_space(4.0);
 
         let n = self.cfg.profile().layers.len();
+        let chosen = self.selection();
         let mut select = None;
         let mut toggle_vis = None;
         // Glisser-déposer : (calque déplacé, place visée dans la liste affichée).
@@ -1435,16 +1764,17 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if n == 0 {
-                    hint(ui, "Aucun calque. Ajoute-en un avec « + Ajouter ».");
+                    hint(ui, t("Aucun calque. Ajoute-en un avec « + Ajouter »."));
                 }
                 // La liste est affichée à l'envers : rangée 0 = calque du dessus.
                 for (row, i) in (0..n).rev().enumerate() {
                     let l = &self.cfg.profile().layers[i];
-                    let (resp, eye) = layer_row(ui, i, l, self.selected == i);
+                    let (resp, eye) = layer_row(ui, i, l, chosen.contains(&i));
                     if eye {
                         toggle_vis = Some(i);
                     } else if resp.clicked() {
-                        select = Some(i);
+                        let m = ui.input(|i| i.modifiers);
+                        select = Some((i, m.command || m.ctrl, m.shift));
                     }
                     if resp.drag_started() {
                         resp.dnd_set_drag_payload(i);
@@ -1473,58 +1803,61 @@ impl App {
                 }
             });
         if let Some(i) = toggle_vis {
-            let l = &mut self.cfg.profile_mut().layers[i];
-            l.visible = !l.visible;
+            // L'œil d'un calque sélectionné parmi plusieurs les affiche ou les masque tous.
+            let on = !self.cfg.profile().layers[i].visible;
+            let targets = if chosen.len() > 1 && chosen.contains(&i) {
+                chosen.clone()
+            } else {
+                vec![i]
+            };
+            for t in targets {
+                self.cfg.profile_mut().layers[t].visible = on;
+            }
         }
-        if let Some(i) = select {
-            self.selected = i;
+        if let Some((i, ctrl, shift)) = select {
+            self.click_layer(i, ctrl, shift);
         }
         if let Some((src, gap)) = moved {
             if let Some(dst) = reorder(&mut self.cfg.profile_mut().layers, src, gap) {
                 self.selected = dst;
+                self.multi.clear();
                 self.animator.reset();
             }
         }
 
         ui.add_space(6.0);
-        let sel = self.selected;
-        let has = sel < n;
+        let sel = self.selection();
+        let has = !sel.is_empty();
+        let top = sel.last().copied().unwrap_or(0);
+        let bottom = sel.first().copied().unwrap_or(0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(has && sel + 1 < n, Button::new("⬆"))
-                .on_hover_text("Monter le calque")
+                .add_enabled(has && top + 1 < n, Button::new("⬆"))
+                .on_hover_text(t("Monter (vers le dessus)"))
                 .clicked()
             {
-                self.cfg.profile_mut().layers.swap(sel, sel + 1);
-                self.selected = sel + 1;
-                self.animator.reset();
+                self.move_selection(true);
             }
             if ui
-                .add_enabled(has && sel > 0, Button::new("⬇"))
-                .on_hover_text("Descendre le calque")
+                .add_enabled(has && bottom > 0, Button::new("⬇"))
+                .on_hover_text(t("Descendre (vers le dessous)"))
                 .clicked()
             {
-                self.cfg.profile_mut().layers.swap(sel, sel - 1);
-                self.selected = sel - 1;
-                self.animator.reset();
+                self.move_selection(false);
             }
-            if ui.add_enabled(has, Button::new("⧉ Dupliquer")).clicked() {
-                let layers = &mut self.cfg.profile_mut().layers;
-                let mut copy = layers[sel].clone();
-                copy.name = format!("{} (copie)", copy.display_name());
-                layers.insert(sel + 1, copy);
-                self.selected = sel + 1;
-                self.animator.reset();
+            if ui
+                .add_enabled(has, Button::new(t("⧉ Dupliquer")))
+                .on_hover_text(t("Dupliquer (Ctrl+D)"))
+                .clicked()
+            {
+                self.duplicate_selection();
             }
             if ui
                 .add_enabled(has, Button::new(RichText::new("🗑").color(DANGER)))
-                .on_hover_text("Supprimer le calque")
+                .on_hover_text(t("Supprimer (Suppr)"))
                 .clicked()
             {
-                let layers = &mut self.cfg.profile_mut().layers;
-                layers.remove(sel);
-                self.selected = sel.min(layers.len().saturating_sub(1));
-                self.animator.reset();
+                self.delete_selection();
             }
         });
     }
@@ -1532,8 +1865,15 @@ impl App {
     fn props_panel(&mut self, ui: &mut Ui) {
         let n = self.cfg.profile().layers.len();
         if self.selected >= n {
-            title(ui, "Propriétés");
-            hint(ui, "Sélectionne ou ajoute un calque pour le modifier.");
+            title(ui, t("Propriétés"));
+            hint(ui, t("Sélectionne ou ajoute un calque pour le modifier."));
+            return;
+        }
+        let chosen = self.selection();
+        if chosen.len() > 1 {
+            let sc_out = scroll_area(self.scroll_to.map(|y| y.min(self.scroll_max)))
+                .show(ui, |ui| self.multi_props(ui, &chosen));
+            self.scroll_max = (sc_out.content_size.y - sc_out.inner_rect.height()).max(0.0);
             return;
         }
         let sel = self.selected;
@@ -1551,9 +1891,13 @@ impl App {
             layers.splice(sel..=sel, parts);
             // La branche du haut, en tête de liste.
             self.selected = sel + n - 1;
+            self.multi.clear();
             self.animator.reset();
             notice = Some((
-                format!("Croix séparée en {n} calques : glisse-les pour changer l'ordre"),
+                tf(
+                    "Croix séparée en {} calques : glisse-les pour changer l'ordre",
+                    &[&n],
+                ),
                 true,
             ));
         }
@@ -1562,10 +1906,143 @@ impl App {
         }
     }
 
+    /// Réglages communs à plusieurs calques sélectionnés.
+    fn multi_props(&mut self, ui: &mut Ui, chosen: &[usize]) {
+        title(ui, &tf("{} calques sélectionnés", &[&chosen.len()]));
+        hint(
+            ui,
+            t(
+                "Ces réglages s'appliquent à tous les calques sélectionnés. Clique sur un seul calque pour le régler en détail.",
+            ),
+        );
+        ui.add_space(6.0);
+        let layers = &mut self.cfg.profile_mut().layers;
+        let first = layers[chosen[0]].clone();
+        let shapes: Vec<usize> = chosen
+            .iter()
+            .copied()
+            .filter(|&i| layers[i].kind != LayerKind::Image)
+            .collect();
+
+        section(ui, t("Couleur et opacité"), true, |ui| {
+            let mut color = first.color;
+            let mut opacity = first.opacity;
+            grid(ui, "multi_color", |ui| {
+                ui.label(t("Couleur"));
+                ui.horizontal(|ui| color_button(ui, &mut color));
+                ui.end_row();
+                ui.label("");
+                swatches(ui, &mut color);
+                ui.end_row();
+                percent(ui, t("Opacité"), &mut opacity);
+            });
+            if color != first.color {
+                for &i in &shapes {
+                    layers[i].color = color;
+                    // Une croix multicolore reprend aussi cette couleur sur ses branches.
+                    if let Some(arms) = layers[i].arm_colors.as_mut() {
+                        *arms = [color; 4];
+                    }
+                }
+            }
+            if opacity != first.opacity {
+                for &i in chosen {
+                    layers[i].opacity = opacity;
+                }
+            }
+        });
+
+        section(ui, t("Contour et halo"), true, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(t("Contour"));
+                if ui.button(t("Avec")).clicked() {
+                    shapes.iter().for_each(|&i| layers[i].outline = true);
+                }
+                if ui.button(t("Sans")).clicked() {
+                    shapes.iter().for_each(|&i| layers[i].outline = false);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(t("Halo lumineux"));
+                if ui.button(t("Avec")).clicked() {
+                    shapes.iter().for_each(|&i| layers[i].glow = true);
+                }
+                if ui.button(t("Sans")).clicked() {
+                    shapes.iter().for_each(|&i| layers[i].glow = false);
+                }
+            });
+        });
+
+        section(ui, t("Position"), true, |ui| {
+            let (mut dx, mut dy) = (0.0f32, 0.0f32);
+            ui.horizontal(|ui| {
+                egui::Grid::new("multi_nudge")
+                    .spacing([4.0, 4.0])
+                    .show(ui, |ui| {
+                        let b = |t: &str| Button::new(t).min_size(vec2(30.0, 26.0));
+                        ui.label("");
+                        if ui.add(b("▲")).clicked() {
+                            dy = -1.0;
+                        }
+                        ui.label("");
+                        ui.end_row();
+                        if ui.add(b("◀")).clicked() {
+                            dx = -1.0;
+                        }
+                        ui.label("");
+                        if ui.add(b("▶")).clicked() {
+                            dx = 1.0;
+                        }
+                        ui.end_row();
+                        ui.label("");
+                        if ui.add(b("▼")).clicked() {
+                            dy = 1.0;
+                        }
+                        ui.label("");
+                        ui.end_row();
+                    });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    hint(ui, t("Déplace tous les calques sélectionnés d'un pixel."));
+                    if ui.button(t("Recentrer")).clicked() {
+                        for &i in chosen {
+                            layers[i].offset_x = 0.0;
+                            layers[i].offset_y = 0.0;
+                        }
+                    }
+                });
+            });
+            if dx != 0.0 || dy != 0.0 {
+                for &i in chosen {
+                    layers[i].offset_x += dx;
+                    layers[i].offset_y += dy;
+                }
+            }
+        });
+
+        section(ui, t("Affichage"), true, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(t("Afficher")).clicked() {
+                    chosen.iter().for_each(|&i| layers[i].visible = true);
+                }
+                if ui.button(t("Masquer")).clicked() {
+                    chosen.iter().for_each(|&i| layers[i].visible = false);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        hint(
+            ui,
+            t(
+                "Les boutons sous la liste montent, descendent, dupliquent ou suppriment toute la sélection.",
+            ),
+        );
+    }
+
     fn preview_panel(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            title(ui, "Aperçu");
+            title(ui, t("Aperçu"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let zoom = &mut self.cfg.options.preview_zoom;
                 if ui.add_enabled(*zoom < 10.0, Button::new("+")).clicked() {
@@ -1575,12 +2052,15 @@ impl App {
                 if ui.add_enabled(*zoom > 1.0, Button::new("−")).clicked() {
                     *zoom = (zoom.round() - 1.0).max(1.0);
                 }
-                ui.label(RichText::new("Zoom").color(DIM));
+                ui.label(RichText::new(t("Zoom")).color(DIM));
             });
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Fond").color(DIM));
-            for (i, name) in ["Sombre", "Clair", "Damier", "Décor"].iter().enumerate() {
+            ui.label(RichText::new(t("Fond")).color(DIM));
+            for (i, name) in [t("Sombre"), t("Clair"), t("Damier"), t("Décor")]
+                .iter()
+                .enumerate()
+            {
                 let on = self.cfg.options.preview_bg == i as u8;
                 if ui.selectable_label(on, *name).clicked() {
                     self.cfg.options.preview_bg = i as u8;
@@ -1588,15 +2068,15 @@ impl App {
             }
             let on = self.cfg.options.preview_bg == 4;
             let label = if self.cfg.options.preview_image.is_empty() || on {
-                "Image…"
+                t("Image…")
             } else {
-                "Image"
+                t("Image")
             };
             if ui
                 .selectable_label(on, label)
-                .on_hover_text(
+                .on_hover_text(t(
                     "Une capture d'écran de ton jeu derrière le réticule, à la même échelle",
-                )
+                ))
                 .clicked()
             {
                 if on || self.cfg.options.preview_image.is_empty() {
@@ -1719,7 +2199,7 @@ impl App {
             ip.text(
                 inset.left_top() + vec2(8.0, 6.0),
                 Align2::LEFT_TOP,
-                "Taille réelle",
+                t("Taille réelle"),
                 FontId::proportional(11.0),
                 Color32::BLACK,
             );
@@ -1727,7 +2207,7 @@ impl App {
         ip.text(
             inset.left_top() + vec2(7.0, 5.0),
             Align2::LEFT_TOP,
-            "Taille réelle",
+            t("Taille réelle"),
             FontId::proportional(11.0),
             label_col,
         );
@@ -1747,11 +2227,14 @@ impl App {
             .next()
             .is_some()
         {
-            "Clic sur l'aperçu ou touche choisie : teste les animations."
+            t("Clic sur l'aperçu ou touche choisie : teste les animations.")
         } else {
-            "Clic gauche / droit maintenu sur l'aperçu : teste les animations."
+            t("Clic gauche / droit maintenu sur l'aperçu : teste les animations.")
         };
-        hint(ui, &format!("{how}  ·  {}×{} px", pm.width(), pm.height()));
+        hint(
+            ui,
+            &tf("{}  ·  {}×{} px", &[&how, &pm.width(), &pm.height()]),
+        );
     }
 
     // --- Bibliothèque ---------------------------------------------------------
@@ -1759,18 +2242,20 @@ impl App {
     fn library(&mut self, ui: &mut Ui) {
         page_header(
             ui,
-            "Bibliothèque",
-            "« Appliquer » remplace les calques du profil actif. « + Profil » crée un nouveau profil avec ce réticule.",
+            t("Bibliothèque"),
+            t(
+                "« Appliquer » remplace les calques du profil actif. « + Profil » crée un nouveau profil avec ce réticule.",
+            ),
         );
         card().show(ui, |ui| {
             ui.horizontal(|ui| {
-                title(ui, "Code de partage");
+                title(ui, t("Code de partage"));
                 ui.add(
                     TextEdit::singleline(&mut self.code_input)
-                        .hint_text("Code Mire (MIRE1:…), Valorant (0;P;…) ou CS2 (CS…)")
+                        .hint_text(t("Code Mire (MIRE1:…), Valorant (0;P;…) ou CS2 (CS…)"))
                         .desired_width(420.0),
                 );
-                if ui.button("Importer comme nouveau profil").clicked() {
+                if ui.button(t("Importer comme nouveau profil")).clicked() {
                     self.import_code();
                 }
             });
@@ -1798,12 +2283,12 @@ impl App {
                     if gi > 0 {
                         ui.add_space(18.0);
                     }
-                    title(ui, g);
+                    title(ui, t(g));
                     if *g == "Recul" {
                         hint(
                             ui,
-                            "Le centre, la barre du haut ou celle du bas bougent tant que le clic gauche est maintenu. \
-                             Effet visuel piloté par la souris : il ne suit pas le recul réel du jeu.",
+                            t("Le centre, la barre du haut ou celle du bas bougent tant que le clic gauche est maintenu. \
+                             Effet visuel piloté par la souris : il ne suit pas le recul réel du jeu."),
                         );
                     }
                     ui.add_space(6.0);
@@ -1852,7 +2337,7 @@ impl App {
         if let Some((i, new_profile)) = action {
             let preset = &self.presets[i];
             let layers = preset.layers.clone();
-            let name = self.cfg.unique_profile_name(preset.name);
+            let name = self.cfg.unique_profile_name(t(preset.name));
             if new_profile {
                 self.cfg.profiles.push(Profile {
                     name: name.clone(),
@@ -1860,15 +2345,18 @@ impl App {
                     ..Default::default()
                 });
                 self.set_active(self.cfg.profiles.len() - 1);
-                self.notify(format!("Nouveau profil « {name} » créé"), true);
+                self.notify(tf("Nouveau profil « {} » créé", &[&name]), true);
             } else {
                 self.cfg.profile_mut().layers = layers;
                 self.selected = 0;
                 self.animator.reset();
                 let profile = self.cfg.profile().name.clone();
-                let preset_name = self.presets[i].name;
+                let preset_name = t(self.presets[i].name);
                 self.notify(
-                    format!("« {preset_name} » appliqué au profil « {profile} »"),
+                    tf(
+                        "« {} » appliqué au profil « {} »",
+                        &[&preset_name, &profile],
+                    ),
                     true,
                 );
             }
@@ -1880,8 +2368,10 @@ impl App {
     fn profiles(&mut self, ui: &mut Ui) {
         page_header(
             ui,
-            "Profils",
-            "Un profil regroupe un réticule et sa position. Passe de l'un à l'autre avec les raccourcis, ou laisse Mire choisir selon le jeu ouvert.",
+            t("Profils"),
+            t(
+                "Un profil regroupe un réticule et sa position. Passe de l'un à l'autre avec les raccourcis, ou laisse Mire choisir selon le jeu ouvert.",
+            ),
         );
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -1899,62 +2389,122 @@ impl App {
     }
 
     fn profile_list(&mut self, ui: &mut Ui) {
-        title(ui, "Mes profils");
+        title(ui, t("Mes profils"));
+        ui.add_space(2.0);
+        ui.add(
+            TextEdit::singleline(&mut self.profile_search)
+                .hint_text(t("Rechercher un profil, un dossier ou un jeu…"))
+                .desired_width(f32::INFINITY),
+        );
         ui.add_space(4.0);
+        let order = self.cfg.display_order();
+        let searching = !self.profile_search.trim().is_empty();
         let mut select = None;
-        for (i, p) in self.cfg.profiles.iter().enumerate() {
-            let active = i == self.cfg.active;
-            let (rect, resp) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
-            let painter = ui.painter();
-            let fill = if active {
-                BG3
-            } else if resp.hovered() {
-                BG2
-            } else {
-                Color32::from_rgb(22, 25, 32)
-            };
-            painter.rect_filled(rect, CornerRadius::same(8), fill);
-            if active {
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0, ACCENT_DIM),
-                    StrokeKind::Inside,
-                );
+        let mut toggle_folder: Option<String> = None;
+        let mut shown = 0;
+        let list_h = (ui.available_height() - 150.0).max(140.0);
+        egui::ScrollArea::vertical()
+            .id_salt("profile_list")
+            .max_height(list_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let mut last_folder = String::new();
+                for &i in &order {
+                    if !self.cfg.profile_matches(i, &self.profile_search) {
+                        continue;
+                    }
+                    let p = &self.cfg.profiles[i];
+                    let folder = p.folder.trim().to_string();
+                    // Une recherche montre aussi le contenu des dossiers repliés.
+                    let collapsed = !searching && self.collapsed_folders.contains(&folder);
+                    if folder != last_folder {
+                        last_folder = folder.clone();
+                        if !folder.is_empty() {
+                            // Pendant une recherche : seulement les profils trouvés.
+                            let count = (0..self.cfg.profiles.len())
+                                .filter(|&j| {
+                                    self.cfg.profiles[j].folder.trim() == folder
+                                        && self.cfg.profile_matches(j, &self.profile_search)
+                                })
+                                .count();
+                            if folder_row(ui, &folder, count, collapsed) {
+                                toggle_folder = Some(folder.clone());
+                            }
+                        }
+                    }
+                    if collapsed && !folder.is_empty() {
+                        continue;
+                    }
+                    shown += 1;
+                    let active = i == self.cfg.active;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+                    // Les profils d'un dossier sont décalés sous son nom.
+                    let rect = if folder.is_empty() {
+                        rect
+                    } else {
+                        Rect::from_min_max(rect.min + vec2(14.0, 0.0), rect.max)
+                    };
+                    let painter = ui.painter();
+                    let fill = if active {
+                        BG3
+                    } else if resp.hovered() {
+                        BG2
+                    } else {
+                        Color32::from_rgb(22, 25, 32)
+                    };
+                    painter.rect_filled(rect, CornerRadius::same(8), fill);
+                    if active {
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0, ACCENT_DIM),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    painter.text(
+                        pos2(rect.left() + 14.0, rect.center().y - 8.0),
+                        Align2::LEFT_CENTER,
+                        &p.name,
+                        FontId::new(14.5, bold()),
+                        Color32::WHITE,
+                    );
+                    let animated = render::has_animation(&p.layers);
+                    painter.text(
+                        pos2(rect.left() + 14.0, rect.center().y + 10.0),
+                        Align2::LEFT_CENTER,
+                        tf(
+                            "{} calque(s){}",
+                            &[&p.layers.len(), &if animated { t(" · animé") } else { "" }],
+                        ),
+                        FontId::proportional(12.0),
+                        DIM,
+                    );
+                    if active {
+                        painter.text(
+                            pos2(rect.right() - 14.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            t("ACTIF"),
+                            FontId::new(11.5, bold()),
+                            ACCENT,
+                        );
+                    }
+                    if resp.clicked() {
+                        select = Some(i);
+                    }
+                    ui.add_space(3.0);
+                }
+            });
+        if shown == 0 && searching {
+            hint(ui, t("Aucun profil ne correspond à la recherche."));
+        }
+        if let Some(f) = toggle_folder {
+            match self.collapsed_folders.iter().position(|c| *c == f) {
+                Some(p) => {
+                    self.collapsed_folders.remove(p);
+                }
+                None => self.collapsed_folders.push(f),
             }
-            painter.text(
-                pos2(rect.left() + 14.0, rect.center().y - 8.0),
-                Align2::LEFT_CENTER,
-                &p.name,
-                FontId::new(14.5, bold()),
-                Color32::WHITE,
-            );
-            let animated = render::has_animation(&p.layers);
-            painter.text(
-                pos2(rect.left() + 14.0, rect.center().y + 10.0),
-                Align2::LEFT_CENTER,
-                format!(
-                    "{} calque(s){}",
-                    p.layers.len(),
-                    if animated { " · animé" } else { "" }
-                ),
-                FontId::proportional(12.0),
-                DIM,
-            );
-            if active {
-                painter.text(
-                    pos2(rect.right() - 14.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    "ACTIF",
-                    FontId::new(11.5, bold()),
-                    ACCENT,
-                );
-            }
-            if resp.clicked() {
-                select = Some(i);
-            }
-            ui.add_space(3.0);
         }
         if let Some(i) = select {
             self.set_active(i);
@@ -1963,40 +2513,53 @@ impl App {
         ui.add_space(8.0);
         let n = self.cfg.profiles.len();
         let a = self.cfg.active;
+        // Monter / descendre : parmi les profils du même dossier.
+        let folder = self.cfg.profile().folder.trim().to_string();
+        let same = |c: &Config, j: usize| c.profiles[j].folder.trim() == folder;
+        let above = (0..a).rev().find(|&j| same(&self.cfg, j));
+        let below = (a + 1..n).find(|&j| same(&self.cfg, j));
         ui.horizontal_wrapped(|ui| {
-            if ui.button("+ Nouveau").clicked() {
+            if ui.button(t("+ Nouveau")).clicked() {
+                let name = self.cfg.unique_profile_name(&tf("Profil {}", &[&(n + 1)]));
                 self.cfg.profiles.push(Profile {
-                    name: format!("Profil {}", n + 1),
+                    name,
+                    folder: folder.clone(),
                     ..Default::default()
                 });
                 self.set_active(n);
             }
-            if ui.button("⧉ Dupliquer").clicked() {
+            if ui.button(t("⧉ Dupliquer")).clicked() {
                 let mut copy = self.cfg.profile().clone();
-                copy.name = format!("{} (copie)", copy.name);
+                copy.name = self
+                    .cfg
+                    .unique_profile_name(&tf("{} (copie)", &[&copy.name]));
                 self.cfg.profiles.insert(a + 1, copy);
                 self.set_active(a + 1);
             }
             if ui
-                .add_enabled(a > 0, Button::new("⬆"))
-                .on_hover_text("Monter")
+                .add_enabled(above.is_some(), Button::new("⬆"))
+                .on_hover_text(t("Monter"))
                 .clicked()
             {
-                self.cfg.profiles.swap(a, a - 1);
-                self.cfg.active = a - 1;
+                if let Some(j) = above {
+                    self.cfg.profiles.swap(a, j);
+                    self.cfg.active = j;
+                }
             }
             if ui
-                .add_enabled(a + 1 < n, Button::new("⬇"))
-                .on_hover_text("Descendre")
+                .add_enabled(below.is_some(), Button::new("⬇"))
+                .on_hover_text(t("Descendre"))
                 .clicked()
             {
-                self.cfg.profiles.swap(a, a + 1);
-                self.cfg.active = a + 1;
+                if let Some(j) = below {
+                    self.cfg.profiles.swap(a, j);
+                    self.cfg.active = j;
+                }
             }
             if ui
                 .add_enabled(
                     n > 1,
-                    Button::new(RichText::new("🗑 Supprimer").color(DANGER)),
+                    Button::new(RichText::new(t("🗑 Supprimer")).color(DANGER)),
                 )
                 .clicked()
             {
@@ -2006,18 +2569,18 @@ impl App {
         if self.confirm_delete && n > 1 {
             ui.add_space(6.0);
             let name = self.cfg.profile().name.clone();
-            ui.label(RichText::new(format!("Supprimer « {name} » ?")).color(WARN));
+            ui.label(RichText::new(tf("Supprimer « {} » ?", &[&name])).color(WARN));
             ui.horizontal(|ui| {
                 if ui
-                    .button(RichText::new("Oui, supprimer").color(DANGER))
+                    .button(RichText::new(t("Oui, supprimer")).color(DANGER))
                     .clicked()
                 {
                     self.cfg.profiles.remove(a);
                     self.set_active(a.min(self.cfg.profiles.len() - 1));
                     self.animator.reset();
-                    self.notify(format!("Profil « {name} » supprimé"), true);
+                    self.notify(tf("Profil « {} » supprimé", &[&name]), true);
                 }
-                if ui.button("Annuler").clicked() {
+                if ui.button(t("Annuler")).clicked() {
                     self.confirm_delete = false;
                 }
             });
@@ -2025,19 +2588,46 @@ impl App {
     }
 
     fn profile_details(&mut self, ui: &mut Ui) {
-        title(ui, "Profil actif");
+        title(ui, t("Profil actif"));
         ui.add_space(4.0);
         let old_name = self.cfg.profile().name.clone();
+        let folders = self.cfg.folders();
         let p = self.cfg.profile_mut();
         grid(ui, "profile_details", |ui| {
-            ui.label("Nom");
+            ui.label(t("Nom"));
             ui.add(TextEdit::singleline(&mut p.name).desired_width(260.0));
             ui.end_row();
-            ui.label("Calques");
+            ui.label(t("Dossier"));
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut p.folder)
+                        .hint_text(t("Aucun dossier"))
+                        .desired_width(150.0),
+                )
+                .on_hover_text(t("Tape un nom pour créer un dossier"));
+                egui::ComboBox::from_id_salt("profile_folder")
+                    .selected_text(t("Choisir…"))
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(p.folder.trim().is_empty(), t("Aucun dossier"))
+                            .clicked()
+                        {
+                            p.folder.clear();
+                        }
+                        for f in &folders {
+                            if ui.selectable_label(p.folder.trim() == f, f).clicked() {
+                                p.folder = f.clone();
+                            }
+                        }
+                    });
+            });
+            ui.end_row();
+            ui.label(t("Calques"));
             ui.label(p.layers.len().to_string());
             ui.end_row();
-            ui.label("Décalage");
-            ui.label(format!("{} px, {} px", p.offset_x, p.offset_y));
+            ui.label(t("Décalage"));
+            ui.label(tf("{} px, {} px", &[&p.offset_x, &p.offset_y]));
             ui.end_row();
         });
         let new_name = self.cfg.profile().name.clone();
@@ -2047,26 +2637,30 @@ impl App {
         }
 
         ui.add_space(14.0);
-        title(ui, "Jeux associés");
+        title(ui, t("Jeux associés"));
         hint(
             ui,
-            "Quand une de ces fenêtres passe au premier plan, Mire active ce profil tout seul. \
+            t(
+                "Quand une de ces fenêtres passe au premier plan, Mire active ce profil tout seul. \
              Exemple : VALORANT pour ce profil, Counter-Strike 2 pour un autre.",
+            ),
         );
         ui.add_space(2.0);
         let mut remove = None;
         ui.horizontal_wrapped(|ui| {
-            for (i, t) in self.cfg.profile().games.iter().enumerate() {
+            for (i, g) in self.cfg.profile().games.iter().enumerate() {
                 if ui
-                    .button(format!("{t}  ✕"))
-                    .on_hover_text("Retirer")
+                    .button(format!("{g}  ✕"))
+                    .on_hover_text(t("Retirer"))
                     .clicked()
                 {
                     remove = Some(i);
                 }
             }
             if self.cfg.profile().games.is_empty() {
-                ui.label(RichText::new("Aucun : ce profil ne s'active pas tout seul.").color(DIM));
+                ui.label(
+                    RichText::new(t("Aucun : ce profil ne s'active pas tout seul.")).color(DIM),
+                );
             }
         });
         if let Some(i) = remove {
@@ -2076,16 +2670,16 @@ impl App {
         ui.horizontal(|ui| {
             let edit = ui.add(
                 TextEdit::singleline(&mut self.new_game)
-                    .hint_text("ex. VALORANT")
+                    .hint_text(t("ex. VALORANT"))
                     .desired_width(200.0),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if ui.button("Ajouter").clicked() || enter {
+            if ui.button(t("Ajouter")).clicked() || enter {
                 add = Some(self.new_game.trim().to_string());
                 self.new_game.clear();
             }
             egui::ComboBox::from_id_salt("profile_game_window")
-                .selected_text("Choisir une fenêtre ouverte…")
+                .selected_text(t("Choisir une fenêtre ouverte…"))
                 .width(240.0)
                 .show_ui(ui, |ui| {
                     for t in win::open_window_titles() {
@@ -2103,41 +2697,41 @@ impl App {
         }
 
         ui.add_space(14.0);
-        title(ui, "Partager");
+        title(ui, t("Partager"));
         hint(
             ui,
-            "Le code contient tout le profil : calques, couleurs, animations et image.",
+            t("Le code contient tout le profil : calques, couleurs, animations et image."),
         );
         let code = self.cfg.profile().to_code();
         ui.horizontal(|ui| {
-            if ui.button("Copier le code").clicked() {
+            if ui.button(t("Copier le code")).clicked() {
                 ui.ctx().copy_text(code.clone());
-                self.notify("Code copié dans le presse-papiers", true);
+                self.notify(t("Code copié dans le presse-papiers"), true);
             }
             if ui
-                .button("Copier en code Valorant")
+                .button(t("Copier en code Valorant"))
                 .on_hover_text(
-                    "À coller dans Valorant : Paramètres › Réticule › Importer le profil",
+                    t("À coller dans Valorant : Paramètres › Réticule › Importer le profil"),
                 )
                 .clicked()
             {
                 match valorant::export(self.cfg.profile()) {
                     Ok((code, notes)) => {
                         ui.ctx().copy_text(code);
-                        let mut msg = String::from("Code Valorant copié.");
+                        let mut msg = String::from(t("Code Valorant copié."));
                         for n in notes {
                             msg.push(' ');
                             msg.push_str(&n);
                         }
                         self.notify(msg, true);
                     }
-                    Err(e) => self.notify(format!("Pas exportable vers Valorant : {e}"), false),
+                    Err(e) => self.notify(tf("Pas exportable vers Valorant : {}", &[&e]), false),
                 }
             }
             if ui
-                .button("Copier en code CS2")
+                .button(t("Copier en code CS2"))
                 .on_hover_text(
-                    "À coller dans CS2, dans les réglages du réticule (bouton de partage et d'import)",
+                    t("À coller dans CS2, dans les réglages du réticule (bouton de partage et d'import)"),
                 )
                 .clicked()
             {
@@ -2145,17 +2739,17 @@ impl App {
                 match crate::cs2::export(self.cfg.profile(), screen_h) {
                     Ok((code, notes)) => {
                         ui.ctx().copy_text(code);
-                        let mut msg = String::from("Code CS2 copié.");
+                        let mut msg = String::from(t("Code CS2 copié."));
                         for n in notes {
                             msg.push(' ');
                             msg.push_str(&n);
                         }
                         self.notify(msg, true);
                     }
-                    Err(e) => self.notify(format!("Pas exportable vers CS2 : {e}"), false),
+                    Err(e) => self.notify(tf("Pas exportable vers CS2 : {}", &[&e]), false),
                 }
             }
-            if ui.button("Exporter en PNG…").clicked() {
+            if ui.button(t("Exporter en PNG…")).clicked() {
                 self.export_png();
             }
         });
@@ -2171,14 +2765,14 @@ impl App {
         );
 
         ui.add_space(14.0);
-        title(ui, "Importer un code");
+        title(ui, t("Importer un code"));
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.code_input)
-                    .hint_text("Code Mire, Valorant (0;P;…) ou CS2 (CS…)")
+                    .hint_text(t("Code Mire, Valorant (0;P;…) ou CS2 (CS…)"))
                     .desired_width(300.0),
             );
-            if ui.button("Importer").clicked() {
+            if ui.button(t("Importer")).clicked() {
                 self.import_code();
             }
         });
@@ -2189,32 +2783,36 @@ impl App {
     fn position(&mut self, ui: &mut Ui) {
         page_header(
             ui,
-            "Position",
-            "Le réticule est centré sur l'écran choisi. Tu peux le décaler au pixel près pour le profil actif.",
+            t("Position"),
+            t(
+                "Le réticule est centré sur l'écran choisi. Tu peux le décaler au pixel près pour le profil actif.",
+            ),
         );
         let monitor = win::monitor_for(&self.cfg.options.monitor);
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, "Écran");
+            title(ui, t("Écran"));
             ui.add_space(4.0);
             let label = |i: usize, m: &win::Monitor| {
-                format!(
+                tf(
                     "Écran {} — {}×{}{}",
-                    i + 1,
-                    m.width(),
-                    m.height(),
-                    if m.primary { " (principal)" } else { "" }
+                    &[
+                        &(i + 1),
+                        &m.width(),
+                        &m.height(),
+                        &if m.primary { t(" (principal)") } else { "" },
+                    ],
                 )
             };
             let current = if self.cfg.options.monitor.is_empty() {
-                "Écran principal (automatique)".to_string()
+                t("Écran principal (automatique)").to_string()
             } else {
                 self.monitors
                     .iter()
                     .enumerate()
                     .find(|(_, m)| m.device == self.cfg.options.monitor)
                     .map(|(i, m)| label(i, m))
-                    .unwrap_or_else(|| "Écran introuvable (principal utilisé)".into())
+                    .unwrap_or_else(|| t("Écran introuvable (principal utilisé)").into())
             };
             ui.horizontal(|ui| {
                 let mut chosen: Option<String> = None;
@@ -2225,7 +2823,7 @@ impl App {
                         if ui
                             .selectable_label(
                                 self.cfg.options.monitor.is_empty(),
-                                "Écran principal (automatique)",
+                                t("Écran principal (automatique)"),
                             )
                             .clicked()
                         {
@@ -2243,7 +2841,7 @@ impl App {
                 if let Some(c) = chosen {
                     self.cfg.options.monitor = c;
                 }
-                if ui.button("Actualiser").clicked() {
+                if ui.button(t("Actualiser")).clicked() {
                     self.monitors = win::monitors();
                 }
             });
@@ -2253,7 +2851,7 @@ impl App {
         let name = self.cfg.profile().name.clone();
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, &format!("Décalage du profil « {name} »"));
+            title(ui, &tf("Décalage du profil « {} »", &[&name]));
             ui.add_space(6.0);
             let p = self.cfg.profile_mut();
             ui.horizontal(|ui| {
@@ -2268,7 +2866,7 @@ impl App {
                     if ui.add(b("◀")).clicked() {
                         p.offset_x -= 1;
                     }
-                    if ui.add(b("●")).on_hover_text("Recentrer").clicked() {
+                    if ui.add(b("●")).on_hover_text(t("Recentrer")).clicked() {
                         p.offset_x = 0;
                         p.offset_y = 0;
                     }
@@ -2286,7 +2884,7 @@ impl App {
                 ui.add_space(24.0);
                 ui.vertical(|ui| {
                     grid(ui, "offsets", |ui| {
-                        ui.label("Horizontal (X)");
+                        ui.label(t("Horizontal (X)"));
                         ui.add(
                             egui::DragValue::new(&mut p.offset_x)
                                 .range(-4000..=4000)
@@ -2294,7 +2892,7 @@ impl App {
                                 .suffix(" px"),
                         );
                         ui.end_row();
-                        ui.label("Vertical (Y)");
+                        ui.label(t("Vertical (Y)"));
                         ui.add(
                             egui::DragValue::new(&mut p.offset_y)
                                 .range(-4000..=4000)
@@ -2303,7 +2901,7 @@ impl App {
                         );
                         ui.end_row();
                     });
-                    hint(ui, "Positif : vers la droite / vers le bas. ● recentre.");
+                    hint(ui, t("Positif : vers la droite / vers le bas. ● recentre."));
                 });
             });
         });
@@ -2313,25 +2911,15 @@ impl App {
         let p = self.cfg.profile();
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, "Bon à savoir");
+            title(ui, t("Bon à savoir"));
             ui.add_space(4.0);
             let (x, y) = (cx + p.offset_x, cy + p.offset_y);
-            ui.label(format!(
-                "• Le centre du réticule est le milieu exact de l'écran ({}×{}) : entre les pixels {} et {} \
-                 horizontalement, {} et {} verticalement.",
-                monitor.width(),
-                monitor.height(),
-                x - 1,
-                x,
-                y - 1,
-                y
-            ));
-            ui.label(format!(
-                "• Un trait d'épaisseur impaire (1, 3 px…) ne peut pas être coupé en deux : il occupe la \
-                 colonne {x} / la ligne {y}. Les épaisseurs paires tombent pile au milieu."
-            ));
-            ui.label("• Mets ton jeu en « Plein écran fenêtré » (ou fenêtré sans bordure). En plein écran exclusif, Windows n'affiche aucune fenêtre par-dessus le jeu.");
-            ui.label("• Si le réticule du jeu et celui de Mire ne se superposent pas exactement, décale d'un pixel.");
+            ui.label(tf("• Le centre du réticule est le milieu exact de l'écran ({}×{}) : entre les pixels {} et {} \
+                 horizontalement, {} et {} verticalement.", &[&monitor.width(), &monitor.height(), &(x - 1), &x, &(y - 1), &y]));
+            ui.label(tf("• Un trait d'épaisseur impaire (1, 3 px…) ne peut pas être coupé en deux : il occupe la \
+                 colonne {} / la ligne {}. Les épaisseurs paires tombent pile au milieu.", &[&x, &y]));
+            ui.label(t("• Mets ton jeu en « Plein écran fenêtré » (ou fenêtré sans bordure). En plein écran exclusif, Windows n'affiche aucune fenêtre par-dessus le jeu."));
+            ui.label(t("• Si le réticule du jeu et celui de Mire ne se superposent pas exactement, décale d'un pixel."));
         });
     }
 
@@ -2340,14 +2928,17 @@ impl App {
     fn options(&mut self, ui: &mut Ui) {
         page_header(
             ui,
-            "Options",
-            "Comportement du réticule, raccourcis clavier et démarrage.",
+            t("Options"),
+            t("Comportement du réticule, raccourcis clavier et démarrage."),
         );
         let sc_out = scroll_area(self.scroll_to.map(|y| y.min(self.scroll_max))).show(ui, |ui| {
+                self.language_card(ui);
+                ui.add_space(12.0);
+
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    title(ui, "Visée (clic droit)");
-                    hint(ui, "Masque le réticule pendant que tu vises, ou affiche un autre profil (par exemple un réticule plus fin pour la lunette).");
+                    title(ui, t("Visée (clic droit)"));
+                    hint(ui, t("Masque le réticule pendant que tu vises, ou affiche un autre profil (par exemple un réticule plus fin pour la lunette)."));
                     ui.add_space(4.0);
                     for m in AdsMode::ALL {
                         ui.radio_value(&mut self.cfg.options.ads_mode, m, m.label());
@@ -2355,10 +2946,10 @@ impl App {
                     if self.cfg.options.ads_mode == AdsMode::Swap {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label("Profil affiché en visant");
+                            ui.label(t("Profil affiché en visant"));
                             let current = self.cfg.options.ads_profile.clone();
                             egui::ComboBox::from_id_salt("ads_profile")
-                                .selected_text(if current.is_empty() { "Choisir…" } else { current.as_str() })
+                                .selected_text(if current.is_empty() { t("Choisir…") } else { current.as_str() })
                                 .width(240.0)
                                 .show_ui(ui, |ui| {
                                     for p in &self.cfg.profiles {
@@ -2367,7 +2958,7 @@ impl App {
                                 });
                         });
                         if self.cfg.profile_index(&self.cfg.options.ads_profile).is_none() {
-                            ui.label(RichText::new("Choisis le profil à afficher pendant la visée (crée-le d'abord dans Profils).").color(WARN));
+                            ui.label(RichText::new(t("Choisis le profil à afficher pendant la visée (crée-le d'abord dans Profils).")).color(WARN));
                         }
                     }
                 });
@@ -2378,15 +2969,15 @@ impl App {
 
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    title(ui, "Nom du profil à l'écran");
+                    title(ui, t("Nom du profil à l'écran"));
                     ui.checkbox(
                         &mut self.cfg.options.show_profile_name,
-                        "Afficher le nom du profil sous le réticule quand il change",
+                        t("Afficher le nom du profil sous le réticule quand il change"),
                     );
                     hint(
                         ui,
-                        "Raccourci, touche d'arme, jeu associé ou menu de l'icône : le nom s'affiche \
-                         une seconde puis s'efface, pour savoir quel réticule est actif.",
+                        t("Raccourci, touche d'arme, jeu associé ou menu de l'icône : le nom s'affiche \
+                         une seconde puis s'efface, pour savoir quel réticule est actif."),
                     );
                 });
                 ui.add_space(12.0);
@@ -2396,8 +2987,8 @@ impl App {
 
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    title(ui, "Raccourcis clavier");
-                    hint(ui, "Ils fonctionnent aussi en jeu. Choisis des combinaisons que tes jeux n'utilisent pas. Échap annule la saisie, Suppr efface.");
+                    title(ui, t("Raccourcis clavier"));
+                    hint(ui, t("Ils fonctionnent aussi en jeu. Choisis des combinaisons que tes jeux n'utilisent pas. Échap annule la saisie, Suppr efface."));
                     ui.add_space(6.0);
                     let mut start: Option<HotkeyField> = None;
                     let mut stop = false;
@@ -2412,10 +3003,10 @@ impl App {
                                 let capturing = self.capture == Some(f);
                                 let current = *f.slot(&mut self.cfg.options.hotkeys);
                                 let text = if capturing {
-                                    RichText::new("Appuie sur une combinaison…").color(ACCENT)
+                                    RichText::new(t("Appuie sur une combinaison…")).color(ACCENT)
                                 } else {
                                     RichText::new(
-                                        current.map(|h| h.label()).unwrap_or_else(|| "Aucun".into()),
+                                        current.map(|h| h.label()).unwrap_or_else(|| t("Aucun").into()),
                                     )
                                 };
                                 if ui
@@ -2430,7 +3021,7 @@ impl App {
                                 }
                                 if ui
                                     .add_enabled(current.is_some(), Button::new("✕"))
-                                    .on_hover_text("Supprimer ce raccourci")
+                                    .on_hover_text(t("Supprimer ce raccourci"))
                                     .clicked()
                                 {
                                     clear = Some(f);
@@ -2447,25 +3038,31 @@ impl App {
                     if let Some(f) = start {
                         self.begin_capture(f);
                     }
-                    if ui.button("Rétablir les raccourcis par défaut").clicked() {
+                    if ui.button(t("Rétablir les raccourcis par défaut")).clicked() {
                         self.cfg.options.hotkeys = Hotkeys::default();
                     }
                 });
                 ui.add_space(12.0);
 
+                self.palette_card(ui);
+                ui.add_space(12.0);
+
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    title(ui, "Démarrage");
+                    title(ui, t("Démarrage"));
                     ui.add_space(4.0);
                     ui.checkbox(
                         &mut self.cfg.options.start_with_windows,
-                        "Lancer Mire au démarrage de Windows",
+                        t("Lancer Mire au démarrage de Windows"),
                     );
                     ui.checkbox(
                         &mut self.cfg.options.start_minimized,
-                        "Démarrer réduit (sans ouvrir cette fenêtre, seulement l'icône près de l'horloge)",
+                        t("Démarrer réduit (sans ouvrir cette fenêtre, seulement l'icône près de l'horloge)"),
                     );
                 });
+                ui.add_space(12.0);
+
+                self.backups_card(ui);
                 ui.add_space(12.0);
 
                 self.config_file_card(ui);
@@ -2476,10 +3073,18 @@ impl App {
 
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    title(ui, "À propos de Mire");
+                    title(ui, t("À propos de Mire"));
                     ui.add_space(4.0);
-                    ui.label("Mire dessine une fenêtre transparente par-dessus l'écran, traversée par les clics. Il ne lit pas la mémoire des jeux, ne s'injecte dans aucun processus et ne modifie aucun fichier de jeu.");
-                    ui.label(RichText::new("Les règles de chaque jeu restent les tiennes : vérifie que les overlays de réticule y sont autorisés avant de jouer en compétitif.").color(WARN));
+                    ui.label(t("Mire dessine une fenêtre transparente par-dessus l'écran, traversée par les clics. Il ne lit pas la mémoire des jeux, ne s'injecte dans aucun processus et ne modifie aucun fichier de jeu."));
+                    ui.label(RichText::new(t("Les règles de chaque jeu restent les tiennes : vérifie que les overlays de réticule y sont autorisés avant de jouer en compétitif.")).color(WARN));
+                    ui.add_space(4.0);
+                    if ui.button(t("Revoir l'assistant de démarrage")).clicked() {
+                        self.wizard_pick = None;
+                        self.dialog = Dialog::Wizard {
+                            step: 0,
+                            first_run: false,
+                        };
+                    }
                 });
             });
         self.scroll_max = (sc_out.content_size.y - sc_out.inner_rect.height()).max(0.0);
@@ -2488,11 +3093,11 @@ impl App {
     fn game_only_card(&mut self, ui: &mut Ui) {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, "Fenêtres de jeu");
+            title(ui, t("Fenêtres de jeu"));
             hint(
                 ui,
-                "Morceaux du titre qui reconnaissent ton jeu. Mire lit seulement le titre de la \
-                 fenêtre active, rien dans le jeu. Les jeux associés aux profils comptent aussi.",
+                t("Morceaux du titre qui reconnaissent ton jeu. Mire lit seulement le titre de la \
+                 fenêtre active, rien dans le jeu. Les jeux associés aux profils comptent aussi."),
             );
             ui.add_space(4.0);
             let o = &mut self.cfg.options;
@@ -2500,17 +3105,17 @@ impl App {
                 ui.add_space(2.0);
                 let mut remove = None;
                 ui.horizontal_wrapped(|ui| {
-                    for (i, t) in o.game_titles.iter().enumerate() {
+                    for (i, g) in o.game_titles.iter().enumerate() {
                         if ui
-                            .button(format!("{t}  ✕"))
-                            .on_hover_text("Retirer")
+                            .button(format!("{g}  ✕"))
+                            .on_hover_text(t("Retirer"))
                             .clicked()
                         {
                             remove = Some(i);
                         }
                     }
                     if o.game_titles.is_empty() {
-                        ui.label(RichText::new("Aucune fenêtre de jeu.").color(WARN));
+                        ui.label(RichText::new(t("Aucune fenêtre de jeu.")).color(WARN));
                     }
                 });
                 if let Some(i) = remove {
@@ -2519,11 +3124,11 @@ impl App {
                 ui.horizontal(|ui| {
                     let edit = ui.add(
                         TextEdit::singleline(&mut self.new_title)
-                            .hint_text("ex. VALORANT")
+                            .hint_text(t("ex. VALORANT"))
                             .desired_width(220.0),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.button("Ajouter").clicked() || enter {
+                    if ui.button(t("Ajouter")).clicked() || enter {
                         let t = self.new_title.trim().to_string();
                         if !t.is_empty() && !o.game_titles.contains(&t) {
                             o.game_titles.push(t);
@@ -2532,7 +3137,7 @@ impl App {
                     }
                     let mut picked = None;
                     egui::ComboBox::from_id_salt("open_windows")
-                        .selected_text("Choisir une fenêtre ouverte…")
+                        .selected_text(t("Choisir une fenêtre ouverte…"))
                         .width(260.0)
                         .show_ui(ui, |ui| {
                             for t in win::open_window_titles() {
@@ -2550,12 +3155,12 @@ impl App {
                 ui.add_space(6.0);
                 ui.checkbox(
                     &mut o.game_only,
-                    "N'afficher le réticule que lorsque le jeu est au premier plan",
+                    t("N'afficher le réticule que lorsque le jeu est au premier plan"),
                 );
                 hint(
                     ui,
-                    "Le réticule disparaît sur le bureau ou une autre fenêtre (Alt+Tab). Il reste \
-                     visible au-dessus de cette fenêtre de réglages, pour voir tes changements.",
+                    t("Le réticule disparaît sur le bureau ou une autre fenêtre (Alt+Tab). Il reste \
+                     visible au-dessus de cette fenêtre de réglages, pour voir tes changements."),
                 );
             }
         });
@@ -2564,17 +3169,17 @@ impl App {
     fn weapon_card(&mut self, ui: &mut Ui) {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, "Réticule par arme");
+            title(ui, t("Réticule par arme"));
             hint(
                 ui,
-                "Appuyer sur une touche d'arme en jeu active le profil choisi, par exemple 1 pour le \
+                t("Appuyer sur une touche d'arme en jeu active le profil choisi, par exemple 1 pour le \
                  fusil et 2 pour le pistolet. Mire ne regarde que ces touches, et seulement quand la \
-                 fenêtre du jeu est au premier plan.",
+                 fenêtre du jeu est au premier plan."),
             );
             ui.add_space(4.0);
             ui.checkbox(
                 &mut self.cfg.options.weapon_keys_on,
-                "Changer de profil avec les touches d'arme",
+                t("Changer de profil avec les touches d'arme"),
             );
             let names: Vec<String> = self.cfg.profiles.iter().map(|p| p.name.clone()).collect();
             let capture = self.weapon_capture;
@@ -2588,20 +3193,20 @@ impl App {
                     .show(ui, |ui| {
                         for (i, k) in self.cfg.options.weapon_keys.iter_mut().enumerate() {
                             let text = if capture == Some(i) {
-                                RichText::new("Appuie sur une touche…").color(ACCENT)
+                                RichText::new(t("Appuie sur une touche…")).color(ACCENT)
                             } else {
-                                RichText::new(format!("Touche {}", vk_name(k.vk)))
+                                RichText::new(tf("Touche {}", &[&vk_name(k.vk)]))
                             };
                             if ui
                                 .add(Button::new(text).min_size(vec2(180.0, 28.0)))
-                                .on_hover_text("Clique puis appuie sur la touche (Échap annule)")
+                                .on_hover_text(t("Clique puis appuie sur la touche (Échap annule)"))
                                 .clicked()
                             {
                                 start = Some(i);
                             }
                             ui.label(RichText::new("→").color(DIM));
                             let shown = if k.profile.is_empty() {
-                                "Choisir un profil…".to_string()
+                                t("Choisir un profil…").to_string()
                             } else {
                                 k.profile.clone()
                             };
@@ -2613,13 +3218,13 @@ impl App {
                                         ui.selectable_value(&mut k.profile, n.clone(), n);
                                     }
                                 });
-                            if ui.button("✕").on_hover_text("Retirer").clicked() {
+                            if ui.button("✕").on_hover_text(t("Retirer")).clicked() {
                                 remove = Some(i);
                             }
                             ui.end_row();
                         }
                     });
-                if ui.button("+ Ajouter une touche").clicked() {
+                if ui.button(t("+ Ajouter une touche")).clicked() {
                     let used: Vec<u32> = self.cfg.options.weapon_keys.iter().map(|k| k.vk).collect();
                     let vk = (0x31..=0x39).find(|v| !used.contains(v)).unwrap_or(0x31);
                     let profile = self.cfg.profile().name.clone();
@@ -2630,21 +3235,21 @@ impl App {
                     && self.cfg.profiles.iter().all(|p| p.games.is_empty());
                 if no_game {
                     ui.label(
-                        RichText::new("Indique d'abord ton jeu dans « Fenêtres de jeu » ci-dessous, sinon les touches ne font rien.")
+                        RichText::new(t("Indique d'abord ton jeu dans « Fenêtres de jeu » ci-dessous, sinon les touches ne font rien."))
                             .color(WARN),
                     );
                 }
                 for k in &o.weapon_keys {
                     if !k.profile.is_empty() && self.cfg.profile_index(&k.profile).is_none() {
                         ui.label(
-                            RichText::new(format!("Le profil « {} » n'existe plus.", k.profile)).color(WARN),
+                            RichText::new(tf("Le profil « {} » n'existe plus.", &[&k.profile])).color(WARN),
                         );
                     }
                 }
                 hint(
                     ui,
-                    "Mire ne sait pas quelle arme tu tiens vraiment : changer d'arme à la molette, \
-                     ramasser une arme ou tomber à court de munitions n'est pas suivi.",
+                    t("Mire ne sait pas quelle arme tu tiens vraiment : changer d'arme à la molette, \
+                     ramasser une arme ou tomber à court de munitions n'est pas suivi."),
                 );
             });
             if let Some(i) = remove {
@@ -2661,73 +3266,86 @@ impl App {
         let ctx = ui.ctx().clone();
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, "Mises à jour");
+            title(ui, t("Mises à jour"));
             hint(
                 ui,
-                "Mire demande à GitHub s'il existe une nouvelle version. C'est son seul accès à \
-                 Internet, et il n'envoie rien te concernant.",
+                t("Mire demande à GitHub s'il existe une nouvelle version : au lancement, puis toutes \
+                 les 6 heures tant qu'il tourne. S'il en trouve une, il te prévient près de \
+                 l'horloge. C'est son seul accès à Internet, et il n'envoie rien te concernant."),
             );
             ui.add_space(4.0);
             ui.checkbox(
                 &mut self.cfg.options.check_updates,
-                "Vérifier à l'ouverture des réglages",
+                t("Vérifier automatiquement les mises à jour"),
             );
             ui.add_space(4.0);
-            ui.label(format!("Version installée : {}", update::current_version()));
+            ui.horizontal(|ui| {
+                ui.label(tf("Version installée : {}", &[&update::current_version()]));
+                if ui.button(t("Quoi de neuf ?")).clicked() {
+                    self.dialog = Dialog::News {
+                        entries: changelog::entries(),
+                        after_update: false,
+                    };
+                }
+            });
             let releases = format!("https://github.com/{}/releases", update::REPO);
             match self.update_state() {
                 UpdateState::Idle => {
-                    if ui.button("Vérifier maintenant").clicked() {
+                    if ui.button(t("Vérifier maintenant")).clicked() {
                         self.check_updates(&ctx);
                     }
                 }
                 UpdateState::Checking => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Recherche d'une nouvelle version…");
+                        ui.label(t("Recherche d'une nouvelle version…"));
                     });
                 }
                 UpdateState::UpToDate => {
-                    ui.label(RichText::new("✓ Mire est à jour.").color(ACCENT));
-                    if ui.button("Vérifier à nouveau").clicked() {
+                    ui.label(RichText::new(t("✓ Mire est à jour.")).color(ACCENT));
+                    if ui.button(t("Vérifier à nouveau")).clicked() {
                         self.check_updates(&ctx);
                     }
                 }
                 UpdateState::Available(rel) => {
                     ui.label(
-                        RichText::new(format!("Version {} disponible", rel.version))
+                        RichText::new(tf("Version {} disponible", &[&rel.version]))
                             .color(ACCENT)
                             .strong(),
                     );
+                    // Nouveautés annoncées sur la page de la version.
+                    for item in changelog::from_release_notes(&rel.notes, i18n::english()) {
+                        ui.label(format!("•  {item}"));
+                    }
                     ui.horizontal(|ui| {
-                        if ui.button("Installer et relancer Mire").clicked() {
+                        if ui.button(t("Installer et relancer Mire")).clicked() {
                             self.install_update(rel.clone(), &ctx);
                         }
-                        if ui.button("Voir les nouveautés").clicked() {
+                        if ui.button(t("Voir les nouveautés")).clicked() {
                             open_url(if rel.page.is_empty() { &releases } else { &rel.page });
                         }
                     });
                     hint(
                         ui,
-                        "Le fichier est vérifié avant de remplacer mire.exe. Tes réglages sont gardés.",
+                        t("Le fichier est vérifié avant de remplacer mire.exe. Tes réglages sont gardés."),
                     );
                 }
                 UpdateState::Installing(v) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(format!("Installation de la version {v}…"));
+                        ui.label(tf("Installation de la version {}…", &[&v]));
                     });
                 }
                 UpdateState::Done => {
-                    ui.label("Mise à jour installée, Mire redémarre…");
+                    ui.label(t("Mise à jour installée, Mire redémarre…"));
                 }
                 UpdateState::Failed(e) => {
-                    ui.label(RichText::new(format!("Vérification impossible : {e}")).color(WARN));
+                    ui.label(RichText::new(tf("Vérification impossible : {}", &[&e])).color(WARN));
                     ui.horizontal(|ui| {
-                        if ui.button("Réessayer").clicked() {
+                        if ui.button(t("Réessayer")).clicked() {
                             self.check_updates(&ctx);
                         }
-                        if ui.button("Ouvrir la page des versions").clicked() {
+                        if ui.button(t("Ouvrir la page des versions")).clicked() {
                             open_url(&releases);
                         }
                     });
@@ -2739,7 +3357,7 @@ impl App {
     fn config_file_card(&mut self, ui: &mut Ui) {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            title(ui, "Fichier de configuration");
+            title(ui, t("Fichier de configuration"));
             ui.add_space(4.0);
             let path = Config::path();
             let portable = Config::is_portable();
@@ -2747,22 +3365,22 @@ impl App {
             hint(
                 ui,
                 if portable {
-                    "Mode portable : la configuration est à côté de mire.exe (pratique sur une clé USB)."
+                    t("Mode portable : la configuration est à côté de mire.exe (pratique sur une clé USB).")
                 } else {
-                    "Dossier de l'utilisateur (%APPDATA%\\Mire) : fonctionne même si Mire est installé dans « Program Files »."
+                    t("Dossier de l'utilisateur (%APPDATA%\\Mire) : fonctionne même si Mire est installé dans « Program Files ».")
                 },
             );
             let mut switch = None;
             ui.horizontal(|ui| {
-                if ui.button("Ouvrir le dossier").clicked() {
+                if ui.button(t("Ouvrir le dossier")).clicked() {
                     let _ = std::process::Command::new("explorer")
                         .arg(format!("/select,{}", path.display()))
                         .spawn();
                 }
                 let label = if portable {
-                    "Ranger dans le dossier de l'utilisateur"
+                    t("Ranger dans le dossier de l'utilisateur")
                 } else {
-                    "Passer en mode portable"
+                    t("Passer en mode portable")
                 };
                 if ui.button(label).clicked() {
                     switch = Some(!portable);
@@ -2775,12 +3393,522 @@ impl App {
                         self.saved = self.cfg.clone();
                         self.pushed = self.cfg.clone();
                         win::post_host(win::WM_MIRE_RELOAD, 0);
-                        self.notify("Configuration déplacée", true);
+                        self.notify(t("Configuration déplacée"), true);
                     }
-                    Err(e) => self.notify(format!("Déplacement impossible : {e}"), false),
+                    Err(e) => self.notify(tf("Déplacement impossible : {}", &[&e]), false),
                 }
             }
         });
+    }
+
+    // --- Cartes d'options ajoutées en 1.4 ---------------------------------------
+
+    fn language_card(&mut self, ui: &mut Ui) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Dans les deux langues : celui qui ne lit pas la langue affichée le trouve.
+            title(ui, "Langue / Language");
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                for l in Lang::ALL {
+                    ui.radio_value(&mut self.cfg.options.language, l, l.label());
+                }
+            });
+        });
+    }
+
+    fn palette_card(&mut self, ui: &mut Ui) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, t("Couleurs"));
+            hint(
+                ui,
+                t("Les pastilles de couleur proposées dans l'éditeur. Les palettes pour daltoniens \
+                 évitent les couleurs que l'on confond."),
+            );
+            ui.add_space(4.0);
+            for p in Palette::ALL {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.cfg.options.palette, p, p.label());
+                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for c in p.colors() {
+                        let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        ui.painter().rect_filled(rect, CornerRadius::same(3), c32(c));
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0, LINE),
+                            StrokeKind::Outside,
+                        );
+                    }
+                });
+            }
+            hint(ui, self.cfg.options.palette.help());
+        });
+    }
+
+    fn backups_card(&mut self, ui: &mut Ui) {
+        let mut restore: Option<backup::Backup> = None;
+        let mut save_now = false;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            title(ui, t("Sauvegardes"));
+            hint(
+                ui,
+                &tf(
+                    "Mire garde les {} dernières versions de ta configuration. Si tu casses un profil \
+                     ou supprimes le mauvais, reviens en arrière ici.",
+                    &[&backup::KEEP],
+                ),
+            );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.cfg.options.backups,
+                t("Sauvegarder automatiquement à chaque séance de réglages"),
+            );
+            ui.horizontal(|ui| {
+                if ui.button(t("Sauvegarder maintenant")).clicked() {
+                    save_now = true;
+                }
+                if ui.button(t("Ouvrir le dossier des sauvegardes")).clicked() {
+                    let dir = backup::dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                }
+            });
+            ui.add_space(4.0);
+            let list = self.backups.get_or_insert_with(backup::list);
+            if list.is_empty() {
+                hint(ui, t("Aucune sauvegarde pour l'instant."));
+            }
+            egui::Grid::new("backups")
+                .num_columns(3)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
+                    for b in list.iter() {
+                        ui.label(b.label());
+                        ui.label(
+                            RichText::new(tf(
+                                "{} profil(s), {} calque(s)",
+                                &[&b.profiles, &b.layers],
+                            ))
+                            .color(DIM),
+                        );
+                        if ui
+                            .button(t("Restaurer"))
+                            .on_hover_text(
+                                t("Reprend les profils et les options de cette sauvegarde. L'état actuel est sauvegardé d'abord."),
+                            )
+                            .clicked()
+                        {
+                            restore = Some(b.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+        if save_now {
+            match backup::snapshot(&self.cfg) {
+                Ok(true) => self.notify(t("Sauvegarde créée"), true),
+                Ok(false) => self.notify(t("Rien de nouveau depuis la dernière sauvegarde"), true),
+                Err(e) => self.notify(tf("Sauvegarde impossible : {}", &[&e]), false),
+            }
+            self.backups = None;
+        }
+        if let Some(b) = restore {
+            self.restore_backup(&b);
+        }
+    }
+
+    fn restore_backup(&mut self, b: &backup::Backup) {
+        let Some(mut c) = backup::load(&b.path) else {
+            self.notify(t("Sauvegarde illisible"), false);
+            return;
+        };
+        // L'état actuel n'est jamais perdu : il devient lui-même une sauvegarde.
+        let _ = backup::snapshot(&self.cfg);
+        keep_session_state(&mut c, &self.cfg);
+        c.options.language = self.cfg.options.language;
+        self.track_history_now();
+        self.cfg = c;
+        self.selected = 0;
+        self.multi.clear();
+        self.animator.reset();
+        self.confirm_delete = false;
+        self.backups = None;
+        self.notify(
+            tf(
+                "Sauvegarde du {} restaurée. « Annuler » revient en arrière.",
+                &[&b.label()],
+            ),
+            true,
+        );
+    }
+
+    // --- Fenêtres : nouveautés et assistant de démarrage -------------------------
+
+    /// Ferme la fenêtre du dessus en retenant qu'elle a été vue.
+    fn close_dialog(&mut self) {
+        match self.dialog {
+            Dialog::News { .. } => {
+                self.cfg.options.last_seen_version = update::current_version().into();
+            }
+            Dialog::Wizard { .. } => {
+                self.cfg.options.onboarded = true;
+                self.cfg.options.last_seen_version = update::current_version().into();
+            }
+            Dialog::None => {}
+        }
+        self.dialog = Dialog::None;
+        self.dialog_from_job = false;
+        self.wizard_pick = None;
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        match self.dialog {
+            Dialog::None => {}
+            Dialog::News { .. } => self.news_dialog(ctx),
+            Dialog::Wizard { .. } => self.wizard_dialog(ctx),
+        }
+    }
+
+    fn news_dialog(&mut self, ctx: &egui::Context) {
+        let Dialog::News {
+            entries,
+            after_update,
+        } = self.dialog.clone()
+        else {
+            return;
+        };
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("news")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            let heading = if after_update {
+                tf("Mire {} est installé", &[&update::current_version()])
+            } else {
+                t("Quoi de neuf").to_string()
+            };
+            ui.label(
+                RichText::new(heading)
+                    .family(bold())
+                    .size(21.0)
+                    .color(Color32::WHITE),
+            );
+            ui.label(RichText::new(t("Voici ce qui a changé.")).color(DIM));
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height(430.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for e in &entries {
+                        title(ui, &tf("Version {}", &[&e.version]));
+                        for item in &e.items {
+                            ui.label(format!("•  {item}"));
+                        }
+                        ui.add_space(8.0);
+                    }
+                    if entries.is_empty() {
+                        hint(ui, t("Rien de nouveau à signaler."));
+                    }
+                });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(Button::new(RichText::new(t("C'est parti")).color(ACCENT)))
+                    .clicked()
+                {
+                    close = true;
+                }
+                if ui.button(t("Toutes les versions sur GitHub")).clicked() {
+                    open_url(&format!("https://github.com/{}/releases", update::REPO));
+                }
+            });
+        });
+        if close || modal.should_close() {
+            self.close_dialog();
+        }
+    }
+
+    fn wizard_dialog(&mut self, ctx: &egui::Context) {
+        let Dialog::Wizard { step, first_run } = self.dialog else {
+            return;
+        };
+        self.ensure_thumbs(ctx);
+        const STEPS: usize = 3;
+        let mut go: Option<usize> = None;
+        let mut finish = false;
+        let mut pick: Option<usize> = None;
+        let modal = egui::Modal::new(egui::Id::unique("wizard")).show(ctx, |ui| {
+            ui.set_width(660.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(30.0, 30.0)));
+                ui.label(
+                    RichText::new(t("Bienvenue dans Mire"))
+                        .family(bold())
+                        .size(21.0)
+                        .color(Color32::WHITE),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // La langue se choisit dès la première fenêtre.
+                    for l in [Lang::En, Lang::Fr] {
+                        let on = i18n::english() == (l == Lang::En);
+                        if ui.selectable_label(on, l.label()).clicked() {
+                            self.cfg.options.language = l;
+                        }
+                    }
+                });
+            });
+            ui.label(RichText::new(tf("Étape {} sur {}", &[&(step + 1), &STEPS])).color(DIM));
+            ui.add_space(8.0);
+            ui.allocate_ui(vec2(660.0, 340.0), |ui| {
+                ui.set_min_size(vec2(660.0, 340.0));
+                match step {
+                    0 => self.wizard_crosshair(ui, &mut pick),
+                    1 => self.wizard_game(ui),
+                    _ => self.wizard_shortcuts(ui),
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(t("Passer"))
+                    .on_hover_text(t("Fermer l'assistant : tout reste réglable ensuite"))
+                    .clicked()
+                {
+                    finish = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let last = step + 1 == STEPS;
+                    let label = if last { t("Terminer") } else { t("Suivant") };
+                    if ui
+                        .add(Button::new(RichText::new(label).color(ACCENT)))
+                        .clicked()
+                    {
+                        if last {
+                            finish = true;
+                        } else {
+                            go = Some(step + 1);
+                        }
+                    }
+                    if ui
+                        .add_enabled(step > 0, Button::new(t("Précédent")))
+                        .clicked()
+                    {
+                        go = Some(step.saturating_sub(1));
+                    }
+                });
+            });
+        });
+        if let Some(i) = pick {
+            self.wizard_pick = Some(i);
+            if first_run {
+                // Premier lancement : le réticule choisi s'affiche tout de suite à l'écran.
+                self.cfg.profile_mut().layers = self.presets[i].layers.clone();
+                self.selected = 0;
+                self.multi.clear();
+                self.animator.reset();
+            }
+        }
+        if let Some(s) = go {
+            self.dialog = Dialog::Wizard { step: s, first_run };
+        }
+        if finish || modal.should_close() {
+            if let (false, Some(i)) = (first_run, self.wizard_pick) {
+                // Assistant relancé depuis les options : le choix devient un nouveau profil,
+                // sans toucher aux profils existants.
+                let name = self.cfg.unique_profile_name(t(self.presets[i].name));
+                self.cfg.profiles.push(Profile {
+                    name,
+                    layers: self.presets[i].layers.clone(),
+                    ..Default::default()
+                });
+                self.set_active(self.cfg.profiles.len() - 1);
+            }
+            self.close_dialog();
+        }
+    }
+
+    fn wizard_crosshair(&mut self, ui: &mut Ui, pick: &mut Option<usize>) {
+        title(ui, t("Choisis ton réticule"));
+        hint(
+            ui,
+            t(
+                "Tu pourras tout changer ensuite dans l'éditeur, ou en prendre un autre dans la bibliothèque.",
+            ),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            for name in WIZARD_PRESETS {
+                let Some(i) = self.presets.iter().position(|p| p.name == name) else {
+                    continue;
+                };
+                let Some(thumb) = self.thumbs.get(i) else {
+                    continue;
+                };
+                let (rect, resp) = ui.allocate_exact_size(vec2(152.0, 128.0), Sense::click());
+                let on = self.wizard_pick == Some(i);
+                let p = ui.painter();
+                p.rect_filled(rect, CornerRadius::same(8), BG1);
+                let stroke = if on {
+                    Stroke::new(2.0, ACCENT)
+                } else if resp.hovered() {
+                    Stroke::new(1.0, ACCENT_DIM)
+                } else {
+                    Stroke::new(1.0, LINE)
+                };
+                p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+                let ppp = ui.ctx().pixels_per_point();
+                let zoom = if thumb.rest * 3.0 <= 84.0 * ppp {
+                    3.0
+                } else {
+                    2.0
+                };
+                let sz = Vec2::splat(thumb.size * zoom / ppp);
+                let area = Rect::from_min_size(rect.min, vec2(rect.width(), 98.0));
+                let min = snap(area.center() - sz / 2.0, ppp);
+                ui.painter_at(area.shrink(2.0)).image(
+                    thumb.tex.id(),
+                    Rect::from_min_size(min, sz),
+                    UV,
+                    Color32::WHITE,
+                );
+                let font = FontId::proportional(13.0);
+                let label = fit_text(ui, t(name), &font, rect.width() - 14.0);
+                ui.painter().text(
+                    pos2(rect.center().x, rect.bottom() - 15.0),
+                    Align2::CENTER_CENTER,
+                    label,
+                    font,
+                    if on { Color32::WHITE } else { TEXT },
+                );
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    *pick = Some(i);
+                }
+            }
+        });
+    }
+
+    fn wizard_game(&mut self, ui: &mut Ui) {
+        title(ui, t("Ton jeu"));
+        hint(
+            ui,
+            t(
+                "Mire reconnaît ton jeu au titre de sa fenêtre : il ne lit rien dans le jeu lui-même. \
+             Il peut alors n'afficher le réticule que pendant que tu joues.",
+            ),
+        );
+        ui.add_space(6.0);
+        let o = &mut self.cfg.options;
+        ui.horizontal_wrapped(|ui| {
+            for game in ["VALORANT", "Counter-Strike 2"] {
+                let at = o.game_titles.iter().position(|g| g == game);
+                if ui.selectable_label(at.is_some(), game).clicked() {
+                    match at {
+                        Some(i) => {
+                            o.game_titles.remove(i);
+                        }
+                        None => o.game_titles.push(game.to_string()),
+                    }
+                }
+            }
+            let mut picked = None;
+            egui::ComboBox::from_id_salt("wizard_windows")
+                .selected_text(t("Un autre jeu : choisir sa fenêtre…"))
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for w in win::open_window_titles() {
+                        if ui.selectable_label(false, &w).clicked() {
+                            picked = Some(w);
+                        }
+                    }
+                });
+            if let Some(w) = picked {
+                if !o.game_titles.contains(&w) {
+                    o.game_titles.push(w);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(t("Jeux reconnus :")).color(DIM));
+            for (i, w) in o.game_titles.iter().enumerate() {
+                if ui
+                    .button(format!("{w}  ✕"))
+                    .on_hover_text(t("Retirer"))
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+            }
+            if o.game_titles.is_empty() {
+                ui.label(RichText::new(t("aucun")).color(DIM));
+            }
+        });
+        if let Some(i) = remove {
+            o.game_titles.remove(i);
+        }
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut o.game_only,
+            t("N'afficher le réticule que lorsque le jeu est au premier plan"),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                t("Mets ton jeu en « Plein écran fenêtré » : en plein écran exclusif, Windows n'affiche rien par-dessus le jeu."),
+            )
+            .color(WARN),
+        );
+        ui.label(
+            RichText::new(
+                t("Vérifie que les overlays de réticule sont autorisés dans ton jeu avant de jouer en compétitif."),
+            )
+            .color(DIM),
+        );
+    }
+
+    fn wizard_shortcuts(&mut self, ui: &mut Ui) {
+        title(ui, t("Les raccourcis"));
+        hint(
+            ui,
+            t(
+                "Ils fonctionnent aussi en jeu. Tu peux les changer dans Options › Raccourcis clavier.",
+            ),
+        );
+        ui.add_space(6.0);
+        egui::Grid::new("wizard_hotkeys")
+            .num_columns(2)
+            .spacing([24.0, 8.0])
+            .show(ui, |ui| {
+                for f in HotkeyField::ALL {
+                    ui.label(f.label());
+                    let key = *f.slot(&mut self.cfg.options.hotkeys);
+                    ui.label(
+                        RichText::new(key.map(|h| h.label()).unwrap_or_else(|| t("Aucun").into()))
+                            .monospace()
+                            .color(ACCENT),
+                    );
+                    ui.end_row();
+                }
+            });
+        ui.add_space(10.0);
+        ui.checkbox(
+            &mut self.cfg.options.start_with_windows,
+            t("Lancer Mire au démarrage de Windows"),
+        );
+        ui.add_space(6.0);
+        hint(
+            ui,
+            t(
+                "Mire reste près de l'horloge : un clic sur son icône rouvre cette fenêtre, un clic droit ouvre son menu.",
+            ),
+        );
     }
 
     fn toast_ui(&mut self, ctx: &egui::Context) {
@@ -2831,15 +3959,25 @@ fn reorder(layers: &mut Vec<Layer>, src: usize, gap: usize) -> Option<usize> {
     Some(dst)
 }
 
-/// Contenu identique, sans compter l'affichage de l'aperçu (zoom, fond).
+/// Reprend de `from` ce qui ne fait pas partie de l'historique ni d'une sauvegarde :
+/// l'affichage de l'aperçu (zoom, fond) et le suivi des versions.
+fn keep_session_state(c: &mut Config, from: &Config) {
+    let (o, f) = (&mut c.options, &from.options);
+    o.preview_bg = f.preview_bg;
+    o.preview_zoom = f.preview_zoom;
+    o.last_seen_version = f.last_seen_version.clone();
+    o.onboarded = f.onboarded;
+    o.update_seen = f.update_seen.clone();
+}
+
+/// Contenu identique, sans compter l'affichage de l'aperçu ni le suivi des versions.
 fn same_content(a: &Config, b: &Config) -> bool {
     if a.profiles != b.profiles || a.active != b.active {
         return false;
     }
-    let mut o = b.options.clone();
-    o.preview_bg = a.options.preview_bg;
-    o.preview_zoom = a.options.preview_zoom;
-    a.options == o
+    let mut b = b.clone();
+    keep_session_state(&mut b, a);
+    a.options == b.options
 }
 
 /// Dessine une rangée de calque (cliquable et déplaçable). Renvoie (rangée, clic sur l'œil).
@@ -2850,7 +3988,11 @@ fn layer_row(ui: &mut Ui, i: usize, l: &Layer, selected: bool) -> (egui::Respons
         Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(26.0, 26.0));
     let eye = ui
         .interact(eye_rect, ui.scope_id().with(("eye", i)), Sense::click())
-        .on_hover_text(if l.visible { "Masquer" } else { "Afficher" });
+        .on_hover_text(if l.visible {
+            t("Masquer")
+        } else {
+            t("Afficher")
+        });
     let p = ui.painter();
     let fill = if selected {
         BG3
@@ -2911,10 +4053,13 @@ fn layer_row(ui: &mut Ui, i: usize, l: &Layer, selected: bool) -> (egui::Respons
         text_col,
     );
     let mut sub = l.kind.label().to_string();
-    if l.anim.effect != Effect::None {
+    let effects: Vec<&str> = l.active_anims().map(|a| a.effect.label()).collect();
+    if !effects.is_empty() {
         sub.push_str(" · ");
-        sub.push_str(l.anim.effect.label());
+        sub.push_str(&effects.join(" + "));
     }
+    let sub = fit_text(ui, &sub, &FontId::proportional(11.5), rect.width() - 82.0);
+    let p = ui.painter();
     p.text(
         pos2(rect.left() + 58.0, rect.center().y + 9.5),
         Align2::LEFT_CENTER,
@@ -2922,11 +4067,44 @@ fn layer_row(ui: &mut Ui, i: usize, l: &Layer, selected: bool) -> (egui::Respons
         FontId::proportional(11.5),
         DIM,
     );
-    if l.anim.effect != Effect::None {
+    if l.is_animated() {
         p.circle_filled(pos2(rect.right() - 14.0, rect.center().y), 3.5, ACCENT);
     }
     let eye = eye.clicked();
     (resp, eye)
+}
+
+/// En-tête d'un dossier de profils : nom, nombre de profils, replié ou non.
+/// Renvoie `true` s'il vient d'être cliqué.
+fn folder_row(ui: &mut Ui, name: &str, count: usize, collapsed: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(6), BG2);
+    }
+    p.text(
+        pos2(rect.left() + 6.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        if collapsed { "▶" } else { "▼" },
+        FontId::proportional(10.0),
+        DIM,
+    );
+    p.text(
+        pos2(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::new(13.5, bold()),
+        TEXT,
+    );
+    p.text(
+        pos2(rect.right() - 8.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        count.to_string(),
+        FontId::proportional(11.5),
+        DIM,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// Raccourcit un texte avec « … » pour qu'il tienne dans `max_w` points.
@@ -2997,7 +4175,8 @@ fn preset_card(
 
     let p = ui.painter();
     let font = FontId::new(14.5, bold());
-    let name = fit_text(ui, preset.name, &font, w - 24.0);
+    let full_name = t(preset.name);
+    let name = fit_text(ui, full_name, &font, w - 24.0);
     let resp_name = p.text(
         pos2(rect.left() + 12.0, thumb_rect.bottom() + 17.0),
         Align2::LEFT_CENTER,
@@ -3005,9 +4184,9 @@ fn preset_card(
         font,
         Color32::WHITE,
     );
-    if name != preset.name {
+    if name != full_name {
         ui.interact(resp_name, ui.scope_id().with(preset.name), Sense::hover())
-            .on_hover_text(preset.name);
+            .on_hover_text(full_name);
     }
     if preset.animated() {
         let badge =
@@ -3016,7 +4195,7 @@ fn preset_card(
         p.text(
             badge.center(),
             Align2::CENTER_CENTER,
-            "ANIMÉ",
+            t("ANIMÉ"),
             FontId::new(10.5, bold()),
             ACCENT,
         );
@@ -3035,12 +4214,12 @@ fn preset_card(
     // Sous-zone dédiée : placer les boutons ne doit pas déplacer le curseur de la grille.
     let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(preset.name));
     let mut out = None;
-    if card_ui.put(b1, Button::new("Appliquer")).clicked() {
+    if card_ui.put(b1, Button::new(t("Appliquer"))).clicked() {
         out = Some(false);
     }
     if card_ui
-        .put(b2, Button::new("+ Profil"))
-        .on_hover_text("Créer un nouveau profil avec ce réticule")
+        .put(b2, Button::new(t("+ Profil")))
+        .on_hover_text(t("Créer un nouveau profil avec ce réticule"))
         .clicked()
     {
         out = Some(true);
@@ -3076,7 +4255,7 @@ fn save_capture(id: u64, img: &ColorImage) -> UiResponse {
     let path = uictl::capture_path();
     let saved = tiny_skia::IntSize::from_wh(w as u32, h as u32)
         .and_then(|s| tiny_skia::Pixmap::from_vec(data, s))
-        .ok_or_else(|| "image vide".to_string())
+        .ok_or_else(|| t("image vide").to_string())
         .and_then(|pm| pm.save_png(&path).map_err(|e| e.to_string()));
     match saved {
         Ok(()) => UiResponse {
@@ -3113,13 +4292,13 @@ fn section(ui: &mut Ui, title_text: &str, open: bool, add: impl FnOnce(&mut Ui))
 }
 
 fn layer_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>, split: &mut bool) {
-    title(ui, "Propriétés du calque");
+    title(ui, t("Propriétés du calque"));
     ui.add_space(4.0);
     grid(ui, "general", |ui| {
-        ui.label("Nom");
+        ui.label(t("Nom"));
         ui.add(TextEdit::singleline(&mut l.name).desired_width(200.0));
         ui.end_row();
-        ui.label("Type");
+        ui.label(t("Type"));
         let before = l.kind;
         egui::ComboBox::from_id_salt("kind")
             .selected_text(l.kind.label())
@@ -3136,38 +4315,138 @@ fn layer_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>, 
             if l.kind == LayerKind::Image {
                 l.outline = false;
             }
-            if l.kind == LayerKind::Circle && before != LayerKind::Circle && l.radius < 2.0 {
+            let ring = |k: LayerKind| matches!(k, LayerKind::Circle | LayerKind::Arc);
+            if ring(l.kind) && !ring(before) && l.radius < 2.0 {
                 l.radius = d.radius;
+            }
+            if l.kind.is_polygon() {
+                // Triangle, losange, chevron : on part de leurs dimensions habituelles.
+                l.size = d.size;
+                l.length = d.length;
+                l.thickness = d.thickness;
+                if l.kind == LayerKind::Chevron {
+                    l.gap = d.gap;
+                }
+            }
+            // Un calque qui portait le nom de sa forme prend celui de la nouvelle.
+            if l.name == before.label() {
+                l.name = l.kind.label().to_string();
             }
         }
         ui.end_row();
     });
 
-    section(ui, "Forme", true, |ui| shape_props(ui, l, notice));
-    section(ui, "Couleur et opacité", true, |ui| {
+    section(ui, t("Forme"), true, |ui| shape_props(ui, l, notice));
+    section(ui, t("Couleur et opacité"), true, |ui| {
         color_props(ui, l, split)
     });
-    section(ui, "Contour", true, |ui| outline_props(ui, l));
-    section(ui, "Position et rotation", false, |ui| {
+    section(ui, t("Contour"), true, |ui| outline_props(ui, l));
+    section(ui, t("Halo lumineux"), false, |ui| glow_props(ui, l));
+    section(ui, t("Position et rotation"), false, |ui| {
         transform_props(ui, l)
     });
-    section(ui, "Animation", true, |ui| anim_props(ui, l));
+    section(ui, t("Animation"), true, |ui| anims_props(ui, l));
+}
+
+fn glow_props(ui: &mut Ui, l: &mut Layer) {
+    if l.kind == LayerKind::Image {
+        hint(ui, t("Pas de halo pour les images."));
+        return;
+    }
+    ui.checkbox(&mut l.glow, t("Afficher un halo lumineux"));
+    ui.add_enabled_ui(l.glow, |ui| {
+        grid(ui, "glow", |ui| {
+            slider(ui, t("Taille"), &mut l.glow_size, 1.0..=24.0, 0.5, " px");
+            percent(ui, t("Intensité"), &mut l.glow_opacity);
+            ui.label(t("Couleur"));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut l.glow_custom, false, t("Celle du calque"));
+                ui.radio_value(&mut l.glow_custom, true, t("Une autre"));
+            });
+            ui.end_row();
+            if l.glow_custom {
+                ui.label("");
+                ui.horizontal(|ui| color_button(ui, &mut l.glow_color));
+                ui.end_row();
+                ui.label("");
+                swatches(ui, &mut l.glow_color);
+                ui.end_row();
+            }
+        });
+    });
+    hint(
+        ui,
+        t(
+            "Une lueur douce autour de la forme, pour un effet néon bien visible sur les décors chargés.",
+        ),
+    );
+}
+
+/// Toutes les animations du calque : elles jouent en même temps, chacune avec son déclencheur.
+fn anims_props(ui: &mut Ui, l: &mut Layer) {
+    let n = l.anim_count();
+    let is_cross = l.kind == LayerKind::Cross;
+    let arms_on = l.arms;
+    let mut remove = None;
+    for i in 0..n {
+        if n > 1 {
+            if i > 0 {
+                ui.add_space(4.0);
+                ui.separator();
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tf("Animation {}", &[&(i + 1)]))
+                        .family(bold())
+                        .color(Color32::WHITE),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text(t("Retirer cette animation"))
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(a) = l.anim_mut(i) {
+            ui.push_id(("anim", i), |ui| anim_props(ui, is_cross, arms_on, a));
+        }
+    }
+    if let Some(i) = remove {
+        l.remove_anim(i);
+    }
+    let last_is_set = l.anims().last().is_some_and(|a| a.effect != Effect::None);
+    if last_is_set && l.anim_count() < MAX_ANIMS {
+        ui.add_space(6.0);
+        if ui
+            .button(t("+ Ajouter une animation"))
+            .on_hover_text(
+                t("Plusieurs animations jouent en même temps sur ce calque, chacune avec son déclencheur"),
+            )
+            .clicked()
+        {
+            l.extra_anims.push(Animation::default());
+        }
+    }
 }
 
 fn shape_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) {
     match l.kind {
         LayerKind::Cross => {
             grid(ui, "shape", |ui| {
-                slider(ui, "Longueur", &mut l.length, 0.0..=80.0, 0.5, " px");
-                slider(ui, "Épaisseur", &mut l.thickness, 0.5..=20.0, 0.5, " px");
-                slider(ui, "Écart", &mut l.gap, -10.0..=60.0, 0.5, " px");
-                ui.label("Branches");
+                slider(ui, t("Longueur"), &mut l.length, 0.0..=80.0, 0.5, " px");
+                slider(ui, t("Épaisseur"), &mut l.thickness, 0.5..=20.0, 0.5, " px");
+                slider(ui, t("Écart"), &mut l.gap, -10.0..=60.0, 0.5, " px");
+                ui.label(t("Branches"));
                 ui.horizontal(|ui| {
                     for (i, (sym, tip)) in [
-                        ("↑", "Haut"),
-                        ("→", "Droite"),
-                        ("↓", "Bas"),
-                        ("←", "Gauche"),
+                        ("↑", t("Haut")),
+                        ("→", t("Droite")),
+                        ("↓", t("Bas")),
+                        ("←", t("Gauche")),
                     ]
                     .iter()
                     .enumerate()
@@ -3179,44 +4458,99 @@ fn shape_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) 
             });
             hint(
                 ui,
-                "Désactive la branche du haut pour une croix en T, tourne de 45° pour un X.",
+                t("Désactive la branche du haut pour une croix en T, tourne de 45° pour un X."),
             );
         }
         LayerKind::Dot => grid(ui, "shape", |ui| {
-            slider(ui, "Taille", &mut l.size, 1.0..=40.0, 0.5, " px");
-            ui.label("Forme");
+            slider(ui, t("Taille"), &mut l.size, 1.0..=40.0, 0.5, " px");
+            ui.label(t("Forme"));
             ui.horizontal(|ui| {
-                ui.radio_value(&mut l.round, false, "Carré");
-                ui.radio_value(&mut l.round, true, "Rond");
+                ui.radio_value(&mut l.round, false, t("Carré"));
+                ui.radio_value(&mut l.round, true, t("Rond"));
             });
             ui.end_row();
         }),
         LayerKind::Circle => grid(ui, "shape", |ui| {
-            slider(ui, "Rayon", &mut l.radius, 1.0..=150.0, 0.5, " px");
-            slider(ui, "Épaisseur", &mut l.thickness, 0.5..=20.0, 0.5, " px");
-            ui.label("Remplissage");
-            ui.checkbox(&mut l.filled, "Disque plein");
+            slider(ui, t("Rayon"), &mut l.radius, 1.0..=150.0, 0.5, " px");
+            slider(ui, t("Épaisseur"), &mut l.thickness, 0.5..=20.0, 0.5, " px");
+            ui.label(t("Remplissage"));
+            ui.checkbox(&mut l.filled, t("Disque plein"));
             ui.end_row();
         }),
         LayerKind::Square => grid(ui, "shape", |ui| {
-            slider(ui, "Côté", &mut l.size, 1.0..=150.0, 0.5, " px");
-            slider(ui, "Épaisseur", &mut l.thickness, 0.5..=20.0, 0.5, " px");
-            ui.label("Remplissage");
-            ui.checkbox(&mut l.filled, "Carré plein");
+            slider(ui, t("Côté"), &mut l.size, 1.0..=150.0, 0.5, " px");
+            slider(ui, t("Épaisseur"), &mut l.thickness, 0.5..=20.0, 0.5, " px");
+            ui.label(t("Remplissage"));
+            ui.checkbox(&mut l.filled, t("Carré plein"));
             ui.end_row();
         }),
+        LayerKind::Triangle => {
+            grid(ui, "shape", |ui| {
+                slider(ui, t("Taille"), &mut l.size, 2.0..=150.0, 0.5, " px");
+                slider(ui, t("Épaisseur"), &mut l.thickness, 0.5..=20.0, 0.5, " px");
+                ui.label(t("Remplissage"));
+                ui.checkbox(&mut l.filled, t("Triangle plein"));
+                ui.end_row();
+            });
+            hint(
+                ui,
+                t(
+                    "La pointe est en haut : tourne le calque (Position et rotation) pour l'orienter.",
+                ),
+            );
+        }
+        LayerKind::Diamond => grid(ui, "shape", |ui| {
+            slider(ui, t("Largeur"), &mut l.size, 2.0..=150.0, 0.5, " px");
+            slider(ui, t("Hauteur"), &mut l.length, 2.0..=150.0, 0.5, " px");
+            slider(ui, t("Épaisseur"), &mut l.thickness, 0.5..=20.0, 0.5, " px");
+            ui.label(t("Remplissage"));
+            ui.checkbox(&mut l.filled, t("Losange plein"));
+            ui.end_row();
+        }),
+        LayerKind::Chevron => {
+            grid(ui, "shape", |ui| {
+                slider(ui, t("Largeur"), &mut l.size, 2.0..=150.0, 0.5, " px");
+                slider(ui, t("Hauteur"), &mut l.length, 1.0..=80.0, 0.5, " px");
+                slider(ui, t("Épaisseur"), &mut l.thickness, 0.5..=20.0, 0.5, " px");
+                slider(ui, t("Écart"), &mut l.gap, -30.0..=80.0, 0.5, " px");
+            });
+            hint(
+                ui,
+                t(
+                    "La pointe du chevron est à « Écart » pixels sous le centre. Tourne le calque de 180° pour un « V ».",
+                ),
+            );
+        }
+        LayerKind::Arc => {
+            grid(ui, "shape", |ui| {
+                slider(ui, t("Rayon"), &mut l.radius, 1.0..=150.0, 0.5, " px");
+                slider(ui, t("Épaisseur"), &mut l.thickness, 0.5..=20.0, 0.5, " px");
+                ui.label(t("Nombre d'arcs"));
+                ui.add(egui::Slider::new(&mut l.segments, 1..=12));
+                ui.end_row();
+                slider(ui, t("Étendue"), &mut l.arc_span, 5.0..=360.0, 1.0, "°");
+            });
+            hint(
+                ui,
+                t(
+                    "Les arcs sont répartis autour du centre, le premier en haut. Tourne le calque de 45° pour les placer dans les coins.",
+                ),
+            );
+        }
         LayerKind::Image => {
             if l.image_png.is_empty() {
                 hint(
                     ui,
-                    "Aucune image. Choisis un PNG avec transparence (256 px max, il sera réduit si besoin).",
+                    t(
+                        "Aucune image. Choisis un PNG avec transparence (256 px max, il sera réduit si besoin).",
+                    ),
                 );
             } else {
-                hint(ui, &format!("Image : {}×{} px", l.image_w, l.image_h));
+                hint(ui, &tf("Image : {}×{} px", &[&l.image_w, &l.image_h]));
             }
-            if ui.button("Choisir une image PNG…").clicked() {
+            if ui.button(t("Choisir une image PNG…")).clicked() {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Image PNG", &["png"])
+                    .add_filter(t("Image PNG"), &["png"])
                     .pick_file()
                 {
                     let res = std::fs::read(&path)
@@ -3227,14 +4561,14 @@ fn shape_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) 
                             l.image_png = b64;
                             l.image_w = w;
                             l.image_h = h;
-                            *notice = Some(("Image importée".into(), true));
+                            *notice = Some((t("Image importée").into(), true));
                         }
                         Err(e) => *notice = Some((e, false)),
                     }
                 }
             }
             grid(ui, "shape", |ui| {
-                slider(ui, "Échelle", &mut l.image_scale, 5.0..=400.0, 1.0, " %");
+                slider(ui, t("Échelle"), &mut l.image_scale, 5.0..=400.0, 1.0, " %");
             });
         }
     }
@@ -3242,7 +4576,7 @@ fn shape_props(ui: &mut Ui, l: &mut Layer, notice: &mut Option<(String, bool)>) 
 
 fn color_props(ui: &mut Ui, l: &mut Layer, split: &mut bool) {
     if l.kind == LayerKind::Image {
-        grid(ui, "color", |ui| percent(ui, "Opacité", &mut l.opacity));
+        grid(ui, "color", |ui| percent(ui, t("Opacité"), &mut l.opacity));
         return;
     }
     let cross = l.kind == LayerKind::Cross;
@@ -3251,7 +4585,7 @@ fn color_props(ui: &mut Ui, l: &mut Layer, split: &mut bool) {
     if cross && (arms >= 2 || l.arm_colors.is_some()) {
         let mut per_arm = l.arm_colors.is_some();
         if ui
-            .checkbox(&mut per_arm, "Une couleur par branche")
+            .checkbox(&mut per_arm, t("Une couleur par branche"))
             .changed()
         {
             l.arm_colors = per_arm.then_some([l.color; 4]);
@@ -3260,7 +4594,7 @@ fn color_props(ui: &mut Ui, l: &mut Layer, split: &mut bool) {
     grid(ui, "color", |ui| {
         match (cross, l.arm_colors.as_mut()) {
             (true, Some(colors)) => {
-                ui.label("Toutes");
+                ui.label(t("Toutes"));
                 // Pastille cochée seulement si les 4 branches ont déjà cette couleur.
                 const MIXED: Rgb = [1, 2, 3];
                 let same = colors.iter().all(|c| *c == colors[0]);
@@ -3271,7 +4605,7 @@ fn color_props(ui: &mut Ui, l: &mut Layer, split: &mut bool) {
                 }
                 ui.end_row();
                 for (i, sym) in ["↑", "→", "↓", "←"].iter().enumerate() {
-                    ui.label(format!("{sym} {}", ARM_NAMES[i]));
+                    ui.label(format!("{sym} {}", t(ARM_NAMES[i])));
                     ui.add_enabled_ui(l.arms[i], |ui| {
                         ui.horizontal(|ui| color_button(ui, &mut colors[i]));
                     });
@@ -3279,7 +4613,7 @@ fn color_props(ui: &mut Ui, l: &mut Layer, split: &mut bool) {
                 }
             }
             _ => {
-                ui.label("Couleur");
+                ui.label(t("Couleur"));
                 ui.horizontal(|ui| color_button(ui, &mut l.color));
                 ui.end_row();
                 ui.label("");
@@ -3287,41 +4621,43 @@ fn color_props(ui: &mut Ui, l: &mut Layer, split: &mut bool) {
                 ui.end_row();
             }
         }
-        percent(ui, "Opacité", &mut l.opacity);
+        percent(ui, t("Opacité"), &mut l.opacity);
     });
     if cross && arms >= 2 {
         ui.add_space(4.0);
-        if ui.button("✂ Séparer les branches en calques").clicked() {
+        if ui.button(t("✂ Séparer les branches en calques")).clicked() {
             *split = true;
         }
         hint(
             ui,
-            "Chaque branche devient un calque, avec sa couleur, son contour et son animation. \
+            t(
+                "Chaque branche devient un calque, avec sa couleur, son contour et son animation. \
 Glisse-les dans la liste pour choisir laquelle passe par-dessus les autres.",
+            ),
         );
     }
 }
 
 fn outline_props(ui: &mut Ui, l: &mut Layer) {
     if l.kind == LayerKind::Image {
-        hint(ui, "Pas de contour pour les images.");
+        hint(ui, t("Pas de contour pour les images."));
         return;
     }
-    ui.checkbox(&mut l.outline, "Afficher un contour");
+    ui.checkbox(&mut l.outline, t("Afficher un contour"));
     ui.add_enabled_ui(l.outline, |ui| {
         grid(ui, "outline", |ui| {
             slider(
                 ui,
-                "Épaisseur",
+                t("Épaisseur"),
                 &mut l.outline_thickness,
                 0.5..=6.0,
                 0.5,
                 " px",
             );
-            ui.label("Couleur");
+            ui.label(t("Couleur"));
             ui.horizontal(|ui| color_button(ui, &mut l.outline_color));
             ui.end_row();
-            percent(ui, "Opacité", &mut l.outline_opacity);
+            percent(ui, t("Opacité"), &mut l.outline_opacity);
         });
     });
 }
@@ -3330,7 +4666,7 @@ fn transform_props(ui: &mut Ui, l: &mut Layer) {
     grid(ui, "transform", |ui| {
         slider(
             ui,
-            "Décalage X",
+            t("Décalage X"),
             &mut l.offset_x,
             -200.0..=200.0,
             0.5,
@@ -3338,29 +4674,31 @@ fn transform_props(ui: &mut Ui, l: &mut Layer) {
         );
         slider(
             ui,
-            "Décalage Y",
+            t("Décalage Y"),
             &mut l.offset_y,
             -200.0..=200.0,
             0.5,
             " px",
         );
-        slider(ui, "Rotation", &mut l.rotation, -180.0..=180.0, 1.0, "°");
-        ui.label("Lissage");
-        ui.checkbox(&mut l.antialias, "Bords adoucis");
+        slider(ui, t("Rotation"), &mut l.rotation, -180.0..=180.0, 1.0, "°");
+        ui.label(t("Lissage"));
+        ui.checkbox(&mut l.antialias, t("Bords adoucis"));
         ui.end_row();
     });
     hint(
         ui,
-        "Sans lissage, les traits restent nets au pixel près (idéal pour les croix).",
+        t("Sans lissage, les traits restent nets au pixel près (idéal pour les croix)."),
     );
 }
 
 /// Choix de la touche d'une animation : touches courantes en jeu, ou n'importe quelle
 /// autre touche saisie au clavier.
 fn key_picker(ui: &mut Ui, vk: &mut u32) {
-    let id = egui::Id::unique("anim_key_capture");
+    // Propre à chaque animation : un calque peut en avoir plusieurs.
+    let id = ui.make_persistent_id("anim_key_capture");
     let capturing = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     if capturing {
+        KEY_CAPTURE.with(|k| k.set(true));
         let mut done = false;
         for ev in ui.ctx().input(|i| i.events.clone()) {
             if let egui::Event::Key {
@@ -3379,34 +4717,31 @@ fn key_picker(ui: &mut Ui, vk: &mut u32) {
         if done {
             ui.ctx().data_mut(|d| d.insert_temp(id, false));
         } else {
-            ui.label(RichText::new("Appuie sur une touche… (Échap annule)").color(ACCENT));
+            ui.label(RichText::new(t("Appuie sur une touche… (Échap annule)")).color(ACCENT));
             return;
         }
     }
     let shown = ANIM_KEYS
         .iter()
         .find(|(k, _)| k == vk)
-        .map(|(_, n)| n.to_string())
+        .map(|(_, n)| t(n).to_string())
         .unwrap_or_else(|| vk_name(*vk));
     egui::ComboBox::from_id_salt("anim_key")
         .selected_text(shown)
         .width(200.0)
         .show_ui(ui, |ui| {
             for (k, n) in ANIM_KEYS {
-                ui.selectable_value(vk, k, n);
+                ui.selectable_value(vk, k, t(n));
             }
-            if ui.selectable_label(false, "Autre touche…").clicked() {
+            if ui.selectable_label(false, t("Autre touche…")).clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(id, true));
             }
         });
 }
 
-fn anim_props(ui: &mut Ui, l: &mut Layer) {
-    let is_cross = l.kind == LayerKind::Cross;
-    let arms_on = l.arms;
-    let a = &mut l.anim;
+fn anim_props(ui: &mut Ui, is_cross: bool, arms_on: [bool; 4], a: &mut Animation) {
     grid(ui, "anim", |ui| {
-        ui.label("Effet");
+        ui.label(t("Effet"));
         egui::ComboBox::from_id_salt("effect")
             .selected_text(a.effect.label())
             .width(200.0)
@@ -3417,7 +4752,7 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
             });
         ui.end_row();
         if a.effect != Effect::None {
-            ui.label("Déclencheur");
+            ui.label(t("Déclencheur"));
             egui::ComboBox::from_id_salt("trigger")
                 .selected_text(a.trigger.label())
                 .width(200.0)
@@ -3428,7 +4763,7 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
                 });
             ui.end_row();
             if a.trigger == Trigger::KeyHeld {
-                ui.label("Touche");
+                ui.label(t("Touche"));
                 key_picker(ui, &mut a.key);
                 ui.end_row();
             }
@@ -3438,8 +4773,10 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
     if a.effect != Effect::None && a.trigger == Trigger::KeyHeld {
         hint(
             ui,
-            "L'effet joue tant que la touche est enfoncée. Mire ne regarde que cette touche. \
+            t(
+                "L'effet joue tant que la touche est enfoncée. Mire ne regarde que cette touche. \
              Pour tester dans l'aperçu, maintiens-la pendant que cette fenêtre est active.",
+            ),
         );
     }
     if a.effect == Effect::None {
@@ -3447,9 +4784,11 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
     }
     if a.effect.needs_hold() && a.trigger == Trigger::Always {
         ui.label(
-            RichText::new("Choisis un déclencheur maintenu (clic ou touche) pour cet effet.")
-                .size(12.5)
-                .color(WARN),
+            RichText::new(t(
+                "Choisis un déclencheur maintenu (clic ou touche) pour cet effet.",
+            ))
+            .size(12.5)
+            .color(WARN),
         );
     }
     let always = a.trigger == Trigger::Always;
@@ -3459,7 +4798,7 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
     let per_arm = a.effect == Effect::Spread && is_cross && a.per_arm;
     if a.effect == Effect::Spread && is_cross {
         let was = a.per_arm;
-        ui.checkbox(&mut a.per_arm, "Régler chaque branche séparément");
+        ui.checkbox(&mut a.per_arm, t("Régler chaque branche séparément"));
         if a.per_arm && !was && a.arm_gap == [6.0; 4] && a.arm_length == [0.0; 4] {
             a.arm_gap = [a.amount; 4];
         }
@@ -3471,16 +4810,22 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
                 .show(ui, |ui| {
                     ui.label("");
                     for (head, tip) in [
-                        ("Écart", "Écart ajouté (la branche s'éloigne du centre)"),
-                        ("Long.", "Longueur ajoutée"),
-                        ("→ X", "Déplacement horizontal (négatif = vers la gauche)"),
-                        ("↓ Y", "Déplacement vertical (négatif = vers le haut)"),
+                        (
+                            t("Écart"),
+                            t("Écart ajouté (la branche s'éloigne du centre)"),
+                        ),
+                        (t("Long."), t("Longueur ajoutée")),
+                        (
+                            "→ X",
+                            t("Déplacement horizontal (négatif = vers la gauche)"),
+                        ),
+                        ("↓ Y", t("Déplacement vertical (négatif = vers le haut)")),
                     ] {
                         ui.label(RichText::new(head).color(DIM)).on_hover_text(tip);
                     }
                     ui.end_row();
                     for i in 0..4 {
-                        let name = format!("{} {}", ["↑", "→", "↓", "←"][i], ARM_NAMES[i]);
+                        let name = format!("{} {}", ["↑", "→", "↓", "←"][i], t(ARM_NAMES[i]));
                         let col = if arms_on[i] { TEXT } else { DIM };
                         ui.label(RichText::new(name).color(col));
                         for v in [
@@ -3502,15 +4847,15 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
             let mut model = false;
             let mut diagonal = false;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Modèles").color(DIM));
-                if ui.small_button("Uniforme").clicked() {
+                ui.label(RichText::new(t("Modèles")).color(DIM));
+                if ui.small_button(t("Uniforme")).clicked() {
                     model = true;
                     a.arm_gap = [6.0; 4];
                     a.arm_length = [0.0; 4];
                 }
                 if ui
-                    .small_button("Barre haute")
-                    .on_hover_text("Seule la branche du haut monte")
+                    .small_button(t("Barre haute"))
+                    .on_hover_text(t("Seule la branche du haut monte"))
                     .clicked()
                 {
                     model = true;
@@ -3518,8 +4863,8 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
                     a.arm_length = [0.0; 4];
                 }
                 if ui
-                    .small_button("Haut + bas")
-                    .on_hover_text("La barre du haut monte, celle du bas descend")
+                    .small_button(t("Haut + bas"))
+                    .on_hover_text(t("La barre du haut monte, celle du bas descend"))
                     .clicked()
                 {
                     model = true;
@@ -3527,27 +4872,27 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
                     a.arm_length = [0.0; 4];
                 }
                 if ui
-                    .small_button("Colonne")
-                    .on_hover_text("Les barres du haut et du bas montent ensemble")
+                    .small_button(t("Colonne"))
+                    .on_hover_text(t("Les barres du haut et du bas montent ensemble"))
                     .clicked()
                 {
                     model = true;
                     a.arm_gap = [9.0, 0.0, -9.0, 0.0];
                     a.arm_length = [0.0; 4];
                 }
-                if ui.small_button("Recul vertical").clicked() {
+                if ui.small_button(t("Recul vertical")).clicked() {
                     model = true;
                     a.arm_gap = [12.0, 3.0, 0.0, 3.0];
                     a.arm_length = [4.0, 0.0, 0.0, 0.0];
                 }
-                if ui.small_button("Horizontal").clicked() {
+                if ui.small_button(t("Horizontal")).clicked() {
                     model = true;
                     a.arm_gap = [0.0, 8.0, 0.0, 8.0];
                     a.arm_length = [0.0; 4];
                 }
                 if ui
-                    .small_button("Haut en biais")
-                    .on_hover_text("La barre du haut monte en dérivant vers la droite")
+                    .small_button(t("Haut en biais"))
+                    .on_hover_text(t("La barre du haut monte en dérivant vers la droite"))
                     .clicked()
                 {
                     model = true;
@@ -3566,7 +4911,9 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
             }
             hint(
                 ui,
-                "Valeurs en pixels, atteintes à pleine intensité. Glisse sur une valeur ou double-clique pour la saisir.",
+                t(
+                    "Valeurs en pixels, atteintes à pleine intensité. Glisse sur une valeur ou double-clique pour la saisir.",
+                ),
             );
             ui.add_space(4.0);
         }
@@ -3575,16 +4922,23 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
     grid(ui, "anim_params", |ui| {
         match a.effect {
             Effect::Spread if per_arm => {}
-            Effect::Spread => slider(ui, "Écartement", &mut a.amount, -20.0..=60.0, 0.5, " px"),
+            Effect::Spread => slider(ui, t("Écartement"), &mut a.amount, -20.0..=60.0, 0.5, " px"),
             Effect::Move => {
-                slider(ui, "Vers X", &mut a.move_x, -150.0..=150.0, 0.5, " px");
-                slider(ui, "Vers Y", &mut a.move_y, -150.0..=150.0, 0.5, " px");
+                slider(ui, t("Vers X"), &mut a.move_x, -150.0..=150.0, 0.5, " px");
+                slider(ui, t("Vers Y"), &mut a.move_y, -150.0..=150.0, 0.5, " px");
             }
-            Effect::Pulse => slider(ui, "Amplitude", &mut a.amount, -90.0..=300.0, 1.0, " %"),
-            Effect::Rotate => slider(ui, "Vitesse", &mut a.amount, -1080.0..=1080.0, 5.0, " °/s"),
+            Effect::Pulse => slider(ui, t("Amplitude"), &mut a.amount, -90.0..=300.0, 1.0, " %"),
+            Effect::Rotate => slider(
+                ui,
+                t("Vitesse"),
+                &mut a.amount,
+                -1080.0..=1080.0,
+                5.0,
+                " °/s",
+            ),
             Effect::Blink => slider(
                 ui,
-                "Période",
+                t("Période"),
                 &mut a.duration_ms,
                 60.0..=3000.0,
                 10.0,
@@ -3592,25 +4946,33 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
             ),
             Effect::Rainbow => slider(
                 ui,
-                "Durée du cycle",
+                t("Durée du cycle"),
                 &mut a.duration_ms,
                 200.0..=20000.0,
                 50.0,
                 " ms",
             ),
+            Effect::Color => {
+                ui.label(t("Couleur visée"));
+                ui.horizontal(|ui| color_button(ui, &mut a.color));
+                ui.end_row();
+                ui.label("");
+                swatches(ui, &mut a.color);
+                ui.end_row();
+            }
             Effect::Appear | Effect::Disappear | Effect::None => {}
         }
         let timed = !matches!(a.effect, Effect::Blink | Effect::Rainbow)
             && !(always && a.effect == Effect::Rotate);
         if timed {
             let (l1, l2) = if always {
-                ("Aller", "Retour")
+                (t("Aller"), t("Retour"))
             } else {
-                ("Montée", "Retour")
+                (t("Montée"), t("Retour"))
             };
             slider(ui, l1, &mut a.duration_ms, 0.0..=3000.0, 10.0, " ms");
             slider(ui, l2, &mut a.return_ms, 0.0..=3000.0, 10.0, " ms");
-            ui.label("Courbe");
+            ui.label(t("Courbe"));
             egui::ComboBox::from_id_salt("curve")
                 .selected_text(a.curve.label())
                 .width(200.0)
@@ -3623,21 +4985,21 @@ fn anim_props(ui: &mut Ui, l: &mut Layer) {
             ui.end_row();
         }
         if !always {
-            slider(ui, "Délai", &mut a.delay_ms, 0.0..=1000.0, 10.0, " ms");
+            slider(ui, t("Délai"), &mut a.delay_ms, 0.0..=1000.0, 10.0, " ms");
         }
     });
     let curve_help = a.curve.help();
     if !always {
         hint(
             ui,
-            &format!(
+            &tf(
                 "Montée : temps pour atteindre l'effet complet en maintenant le clic. Retour : temps pour revenir une fois relâché. \
                  Courbe : {} Délai : le clic doit rester enfoncé ce temps avant que l'effet démarre, un tir isolé ne déclenche rien.",
-                curve_help.to_lowercase()
+                &[&curve_help.to_lowercase()],
             ),
         );
     } else {
-        hint(ui, &format!("Courbe : {}", curve_help.to_lowercase()));
+        hint(ui, &tf("Courbe : {}", &[&curve_help.to_lowercase()]));
     }
 }
 
@@ -3649,10 +5011,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_external();
+        self.apply_language(&ctx);
+        PALETTE.with(|p| p.set(self.cfg.options.palette));
         self.poll_host(&ctx);
         self.poll_ui_request(&ctx);
         self.handle_capture(&ctx);
         self.history_shortcuts(&ctx);
+        let capturing_key = KEY_CAPTURE.with(|k| k.replace(false));
+        self.editor_shortcuts(&ctx, capturing_key);
 
         egui::Panel::top("top")
             .exact_size(58.0)
@@ -3681,6 +5047,18 @@ impl eframe::App for App {
                 Page::Options => self.options(ui),
             });
 
+        // Un défilement demandé par un clic (« voir la mise à jour ») ne reste imposé que
+        // quelques images : ensuite la molette reprend la main.
+        if self.ui_job.is_none() && self.scroll_to.is_some() {
+            if self.scroll_hold == 0 {
+                self.scroll_to = None;
+            } else {
+                self.scroll_hold -= 1;
+                ctx.request_repaint();
+            }
+        }
+
+        self.dialogs(&ctx);
         self.toast_ui(&ctx);
         self.track_history(&ctx);
         self.autosave(&ctx);

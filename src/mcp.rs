@@ -110,17 +110,25 @@ fn profile_arg() -> Value {
 }
 
 fn tools() -> Value {
-    let layer_fields = "Champs d'un calque : name, visible, kind (Cross|Dot|Circle|Square|Image), \
+    let layer_fields = "Champs d'un calque : name, visible, kind (Cross|Dot|Circle|Square|Triangle|\
+Diamond|Chevron|Arc|Image), \
 color [r,g,b], arm_colors (croix : [[r,g,b] ×4] pour une couleur par branche haut, droite, bas, \
 gauche, ou null pour une seule couleur), opacity 0-1, thickness, length, gap, \
 arms [haut,droite,bas,gauche] (booléens), \
 size, radius, filled, round, outline, outline_thickness, outline_color, outline_opacity, \
+glow (halo lumineux), glow_size (px), glow_opacity 0-1, glow_custom + glow_color [r,g,b] (halo \
+d'une autre couleur que le calque), \
 offset_x, offset_y, rotation (degrés), antialias, anim {effect (None|Spread|Move|Pulse|Rotate|\
-Blink|Rainbow|Appear|Disappear), trigger (Always|LeftHeld|RightHeld|KeyHeld), key (code de \
+Blink|Rainbow|Color|Appear|Disappear), trigger (Always|LeftHeld|RightHeld|KeyHeld), key (code de \
 touche virtuelle Windows du déclencheur KeyHeld, ex. 17 Ctrl, 32 Espace, 16 Maj), amount, move_x, move_y \
-(négatif = vers le haut), duration_ms, return_ms, delay_ms (temps de clic maintenu avant que \
+(négatif = vers le haut), color [r,g,b] (couleur visée par l'effet Color), duration_ms, return_ms, \
+delay_ms (temps de clic maintenu avant que \
 l'effet démarre), curve (Smooth|Linear|Snap|Bounce), per_arm, arm_gap [4], arm_length [4], \
-arm_dx [4], arm_dy [4] (déplacement de chaque branche, négatif = vers la gauche / le haut)}. \
+arm_dx [4], arm_dy [4] (déplacement de chaque branche, négatif = vers la gauche / le haut)}, \
+extra_anims (liste d'animations de la même forme que anim, jouées en même temps : 3 au plus). \
+Formes : Triangle (size = côté, pointe en haut, filled), Diamond (size = largeur, length = hauteur, \
+filled), Chevron (size = largeur, length = hauteur, thickness, gap = distance de la pointe sous le \
+centre), Arc (radius, thickness, segments = nombre d'arcs, arc_span = étendue de chaque arc en degrés). \
 Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l'écran.";
     json!([
         {
@@ -260,13 +268,15 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
         {
             "name": "update_profile",
             "title": "Modifier un profil",
-            "description": "Modifie le nom, les jeux associés (games : morceaux de titre de fenêtre \
+            "description": "Modifie le nom, le dossier (folder : range le profil dans ce dossier, \
+    texte vide pour l'en sortir), les jeux associés (games : morceaux de titre de fenêtre \
     qui activent ce profil tout seul) ou le décalage (offset_x, offset_y en pixels) d'un profil.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "profile": profile_arg(),
                     "name": { "type": "string" },
+                    "folder": { "type": "string" },
                     "games": { "type": "array", "items": { "type": "string" } },
                     "offset_x": { "type": "integer" },
                     "offset_y": { "type": "integer" }
@@ -297,6 +307,8 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
     game_titles (morceaux du titre de la fenêtre du jeu), weapon_keys_on, \
     weapon_keys ([{vk: code de touche virtuelle, ex. 49 pour « 1 », profile: nom du profil}]), \
     check_updates, show_profile_name (nom du profil affiché brièvement quand il change), \
+    language (Auto|Fr|En), palette (Standard|RedGreen|BlueYellow|Contrast : pastilles de couleur \
+    de l'éditeur), backups (sauvegardes automatiques), \
     start_with_windows, start_minimized, monitor. \
     Les jeux qui activent un profil tout seul se règlent par profil (champ « games » du profil).",
             "inputSchema": {
@@ -325,7 +337,11 @@ Branches dans l'ordre haut, droite, bas, gauche. Les tailles sont en pixels de l
                     "scroll": { "type": "number", "minimum": 0, "description": "Défilement de la zone principale (points)." },
                     "expand_all": { "type": "boolean", "description": "Déplie toutes les sections." },
                     "open_add_menu": { "type": "boolean", "description": "Ouvre le menu « + Ajouter »." },
-                    "hover_preset": { "type": "integer", "minimum": 0, "description": "Bibliothèque : anime la vignette de ce réticule (index de list_presets), comme au survol." }
+                    "hover_preset": { "type": "integer", "minimum": 0, "description": "Bibliothèque : anime la vignette de ce réticule (index de list_presets), comme au survol." },
+                    "select_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Éditeur : calques sélectionnés ensemble (réglages communs)." },
+                    "search": { "type": "string", "description": "Profils : texte tapé dans la recherche." },
+                    "dialog": { "type": "string", "enum": ["news", "wizard", "none"], "description": "Fenêtre affichée par-dessus : news (« Quoi de neuf »), wizard (assistant de démarrage), none (ferme celle qui est ouverte et retient qu'elle a été vue)." },
+                    "wizard_step": { "type": "integer", "minimum": 0, "maximum": 2, "description": "Étape de l'assistant : 0 réticule, 1 jeu, 2 raccourcis." }
                 },
                 "required": ["page"]
             },
@@ -427,9 +443,11 @@ fn layer_index(cfg: &Config, p: usize, args: &Value) -> Result<usize, String> {
 /// depuis une application empaquetée qui ne voit qu'une copie privée de %APPDATA%.
 fn commit(mut cfg: Config) -> Result<Config, String> {
     cfg.sanitize();
+    // L'overlay garde lui-même l'ancienne configuration avant d'enregistrer.
     if win::send_config_to_host(&cfg, true) {
         return Ok(cfg);
     }
+    crate::backup::before_external_change();
     cfg.save()
         .map_err(|e| format!("enregistrement impossible : {e}"))?;
     win::post_host(win::WM_MIRE_RELOAD, 0);
@@ -437,14 +455,14 @@ fn commit(mut cfg: Config) -> Result<Config, String> {
 }
 
 fn layer_summary(i: usize, l: &Layer) -> Value {
-    let anim = if l.anim.effect == Effect::None {
+    let anims: Vec<String> = l
+        .active_anims()
+        .map(|a| format!("{} — {}", a.effect.label(), a.trigger.label()))
+        .collect();
+    let anim = if anims.is_empty() {
         Value::Null
     } else {
-        json!(format!(
-            "{} — {}",
-            l.anim.effect.label(),
-            l.anim.trigger.label()
-        ))
+        json!(anims.join(" + "))
     };
     json!({
         "index": i,
@@ -465,6 +483,7 @@ fn get_state() -> ToolResult {
             json!({
                 "index": i,
                 "name": p.name,
+                "folder": p.folder,
                 "layers": p.layers.iter().enumerate().map(|(j, l)| layer_summary(j, l)).collect::<Vec<_>>(),
             })
         })
@@ -744,6 +763,10 @@ fn update_profile(args: &Value) -> ToolResult {
         cfg.rename_profile_refs(&old, name);
         changed.push("nom");
     }
+    if let Some(folder) = args.get("folder").and_then(Value::as_str) {
+        cfg.profiles[p].folder = folder.trim().to_string();
+        changed.push("dossier");
+    }
     if let Some(v) = args.get("games") {
         let games: Vec<String> =
             serde_json::from_value(v.clone()).map_err(|_| "games : liste de textes attendue")?;
@@ -771,7 +794,7 @@ fn update_profile(args: &Value) -> ToolResult {
         }
     }
     if changed.is_empty() {
-        return Err("rien à modifier : donne name, games, offset_x ou offset_y".into());
+        return Err("rien à modifier : donne name, folder, games, offset_x ou offset_y".into());
     }
     let cfg = commit(cfg)?;
     let pr = &cfg.profiles[p];
@@ -1075,6 +1098,27 @@ fn ui_screenshot(args: &Value) -> ToolResult {
             .get("hover_preset")
             .and_then(Value::as_u64)
             .map(|v| v as usize),
+        dialog: args
+            .get("dialog")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        wizard_step: args.get("wizard_step").and_then(Value::as_u64).unwrap_or(0) as usize,
+        select_layers: args
+            .get("select_layers")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|v| v as usize)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        search: args
+            .get("search")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     };
     let _ = std::fs::remove_file(uictl::response_path());
     let json = serde_json::to_vec(&req).map_err(|e| e.to_string())?;

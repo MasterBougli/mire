@@ -1,6 +1,7 @@
 //! Bibliothèque de réticules prêts à l'emploi.
 
 use crate::config::*;
+use crate::i18n::t;
 
 pub struct Preset {
     pub name: &'static str,
@@ -11,7 +12,7 @@ pub struct Preset {
 
 impl Preset {
     pub fn animated(&self) -> bool {
-        self.layers.iter().any(|l| l.anim.effect != Effect::None)
+        self.layers.iter().any(|l| l.is_animated())
     }
 }
 
@@ -19,7 +20,7 @@ impl Preset {
 
 fn cross(length: f32, thickness: f32, gap: f32, color: Rgb) -> Layer {
     Layer {
-        name: "Croix".into(),
+        name: t("Croix").into(),
         kind: LayerKind::Cross,
         length,
         thickness,
@@ -31,7 +32,7 @@ fn cross(length: f32, thickness: f32, gap: f32, color: Rgb) -> Layer {
 
 fn dot(size: f32, color: Rgb) -> Layer {
     Layer {
-        name: "Point".into(),
+        name: t("Point").into(),
         size,
         color,
         ..Layer::new(LayerKind::Dot)
@@ -40,7 +41,7 @@ fn dot(size: f32, color: Rgb) -> Layer {
 
 fn circle(radius: f32, thickness: f32, color: Rgb) -> Layer {
     Layer {
-        name: "Cercle".into(),
+        name: t("Cercle").into(),
         radius,
         thickness,
         color,
@@ -50,7 +51,7 @@ fn circle(radius: f32, thickness: f32, color: Rgb) -> Layer {
 
 fn square(size: f32, thickness: f32, color: Rgb) -> Layer {
     Layer {
-        name: "Carré".into(),
+        name: t("Carré").into(),
         size,
         thickness,
         color,
@@ -58,8 +59,29 @@ fn square(size: f32, thickness: f32, color: Rgb) -> Layer {
     }
 }
 
+/// Une des formes ajoutées en 1.4 (triangle, losange, chevron, arcs), dans cette couleur.
+fn shape(kind: LayerKind, color: Rgb) -> Layer {
+    Layer {
+        color,
+        ..Layer::new(kind)
+    }
+}
+
 trait LayerExt {
     fn named(self, n: &str) -> Layer;
+    /// Largeur et hauteur (losange, chevron) ou taille (triangle).
+    fn sized(self, w: f32, h: f32) -> Layer;
+    fn gap(self, g: f32) -> Layer;
+    fn filled(self) -> Layer;
+    /// Nombre d'arcs et étendue de chacun en degrés.
+    fn arcs(self, n: u32, span: f32) -> Layer;
+    fn radius(self, r: f32) -> Layer;
+    /// Halo lumineux de cette taille, de la couleur de la forme.
+    fn glow(self, size: f32) -> Layer;
+    /// Animation supplémentaire, jouée en même temps que la première.
+    fn also(self, a: Animation) -> Layer;
+    /// Passe à cette couleur tant que le déclencheur est actif.
+    fn color_to(self, trigger: Trigger, color: Rgb, dur: f32, ret: f32) -> Layer;
     fn no_outline(self) -> Layer;
     fn opacity(self, o: f32) -> Layer;
     fn rot(self, r: f32) -> Layer;
@@ -79,6 +101,41 @@ trait LayerExt {
 }
 
 impl LayerExt for Layer {
+    fn sized(mut self, w: f32, h: f32) -> Layer {
+        self.size = w;
+        self.length = h;
+        self
+    }
+    fn gap(mut self, g: f32) -> Layer {
+        self.gap = g;
+        self
+    }
+    fn filled(mut self) -> Layer {
+        self.filled = true;
+        self
+    }
+    fn arcs(mut self, n: u32, span: f32) -> Layer {
+        self.segments = n;
+        self.arc_span = span;
+        self
+    }
+    fn radius(mut self, r: f32) -> Layer {
+        self.radius = r;
+        self
+    }
+    fn glow(mut self, size: f32) -> Layer {
+        self.glow = true;
+        self.glow_size = size;
+        self
+    }
+    fn also(mut self, a: Animation) -> Layer {
+        self.extra_anims.push(a);
+        self
+    }
+    fn color_to(mut self, trigger: Trigger, color: Rgb, dur: f32, ret: f32) -> Layer {
+        self.anim = color_anim(trigger, color, dur, ret);
+        self
+    }
     fn arm_colors(mut self, colors: [Rgb; 4]) -> Layer {
         self.arm_colors = Some(colors);
         self
@@ -107,7 +164,8 @@ impl LayerExt for Layer {
         self
     }
     fn named(mut self, n: &str) -> Layer {
-        self.name = n.into();
+        // Les calques des réticules fournis portent un nom dans la langue de l'interface.
+        self.name = t(n).to_string();
         self
     }
     fn no_outline(mut self) -> Layer {
@@ -185,6 +243,17 @@ impl LayerExt for Layer {
     }
 }
 
+fn color_anim(trigger: Trigger, color: Rgb, dur: f32, ret: f32) -> Animation {
+    Animation {
+        effect: Effect::Color,
+        trigger,
+        color,
+        duration_ms: dur,
+        return_ms: ret,
+        ..Default::default()
+    }
+}
+
 /// Réticule du profil créé au premier lancement.
 pub fn default_layers() -> Vec<Layer> {
     vec![cross(5.0, 2.0, 3.0, GREEN), dot(2.0, GREEN)]
@@ -254,6 +323,42 @@ pub fn all() -> Vec<Preset> {
             vec![
                 cross(6.0, 2.0, 3.0, WHITE).arm_colors([CYAN, WHITE, CYAN, WHITE]),
                 dot(2.0, WHITE),
+            ],
+        ),
+        // Formes de la version 1.4.
+        p(
+            "Chevron",
+            vec![
+                shape(LayerKind::Chevron, YELLOW).sized(16.0, 8.0).gap(2.0),
+                dot(2.0, YELLOW),
+            ],
+        ),
+        p(
+            "Arcs de cercle",
+            vec![
+                shape(LayerKind::Arc, WHITE)
+                    .radius(11.0)
+                    .arcs(4, 50.0)
+                    .rot(45.0),
+                dot(2.0, WHITE),
+            ],
+        ),
+        p(
+            "Losange",
+            vec![
+                shape(LayerKind::Diamond, CYAN).sized(16.0, 16.0),
+                dot(2.0, CYAN),
+            ],
+        ),
+        p(
+            "Triangle",
+            vec![shape(LayerKind::Triangle, GREEN).sized(9.0, 9.0).filled()],
+        ),
+        p(
+            "Néon",
+            vec![
+                cross(6.0, 2.0, 4.0, CYAN).no_outline().glow(5.0),
+                dot(2.0, WHITE).no_outline().glow(4.0),
             ],
         ),
         // --- Animés ---
@@ -353,6 +458,46 @@ pub fn all() -> Vec<Preset> {
                     .anim(Spread, LeftHeld, -4.0, 150.0, 200.0)
                     .on_key(0x11),
                 dot(2.0, CYAN),
+            ],
+        ),
+        // Couleur animée et animations multiples (version 1.4).
+        p(
+            "Rouge au tir",
+            vec![
+                cross(5.0, 2.0, 3.0, WHITE).color_to(LeftHeld, RED, 80.0, 200.0),
+                dot(2.0, WHITE).color_to(LeftHeld, RED, 80.0, 200.0),
+            ],
+        ),
+        p(
+            "Tir + saut",
+            vec![
+                cross(5.0, 2.0, 3.0, GREEN)
+                    .named("Croix (s'écarte au tir, jaune en sautant)")
+                    .anim(Spread, LeftHeld, 6.0, 120.0, 250.0)
+                    .also(Animation {
+                        key: 0x20,
+                        ..color_anim(KeyHeld, YELLOW, 100.0, 250.0)
+                    }),
+                dot(2.0, GREEN),
+            ],
+        ),
+        p(
+            "Arcs tournants",
+            vec![
+                shape(LayerKind::Arc, CYAN)
+                    .radius(11.0)
+                    .arcs(3, 70.0)
+                    .named("Arcs (tournent et s'ouvrent au tir)")
+                    .anim(Rotate, Always, 60.0, 0.0, 0.0)
+                    .also(Animation {
+                        effect: Spread,
+                        trigger: LeftHeld,
+                        amount: 5.0,
+                        duration_ms: 120.0,
+                        return_ms: 250.0,
+                        ..Default::default()
+                    }),
+                dot(2.0, WHITE),
             ],
         ),
         // --- Recul : le centre ou la barre du haut monte au clic gauche maintenu ---

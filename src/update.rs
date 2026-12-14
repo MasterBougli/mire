@@ -4,6 +4,7 @@
 //! C'est le seul accès réseau de Mire. Il passe par WinHTTP (inclus dans Windows) et
 //! n'envoie rien d'autre qu'une requête de lecture vers GitHub.
 
+use crate::i18n::{t, tf};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -25,6 +26,8 @@ pub struct Release {
     pub page: String,
     pub exe_url: String,
     pub sums_url: String,
+    /// Texte de la page de la version (les nouveautés y figurent).
+    pub notes: String,
 }
 
 pub fn current_version() -> &'static str {
@@ -57,10 +60,10 @@ pub fn latest() -> Result<Release, String> {
 
 fn parse_release(body: &[u8]) -> Result<Release, String> {
     let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "réponse de GitHub illisible".to_string())?;
+        serde_json::from_slice(body).map_err(|_| t("réponse de GitHub illisible").to_string())?;
     let tag = v["tag_name"]
         .as_str()
-        .ok_or("aucune version publiée pour l'instant")?;
+        .ok_or(t("aucune version publiée pour l'instant"))?;
     let asset = |name: &str| -> Option<String> {
         v["assets"].as_array()?.iter().find_map(|a| {
             (a["name"].as_str()? == name)
@@ -70,10 +73,22 @@ fn parse_release(body: &[u8]) -> Result<Release, String> {
     Ok(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         page: v["html_url"].as_str().unwrap_or_default().to_string(),
-        exe_url: asset(EXE_NAME).ok_or("la version publiée ne contient pas mire.exe")?,
+        exe_url: asset(EXE_NAME).ok_or(t("la version publiée ne contient pas mire.exe"))?,
         sums_url: asset(SUMS_NAME)
-            .ok_or("la version publiée ne contient pas de somme de contrôle")?,
+            .ok_or(t("la version publiée ne contient pas de somme de contrôle"))?,
+        notes: v["body"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(8000)
+            .collect(),
     })
+}
+
+/// Y a-t-il une version plus récente que celle-ci ? `Ok(None)` si Mire est à jour.
+pub fn newer_release() -> Result<Option<Release>, String> {
+    let rel = latest()?;
+    Ok(is_newer(&rel.version, current_version()).then_some(rel))
 }
 
 /// Télécharge la version, vérifie sa somme de contrôle et remplace `exe`.
@@ -89,12 +104,12 @@ pub fn install(rel: &Release, exe: &Path) -> Result<(), String> {
             let name = it.next()?.trim_start_matches('*');
             (name == EXE_NAME).then(|| hash.to_ascii_lowercase())
         })
-        .ok_or("somme de contrôle de mire.exe introuvable")?;
+        .ok_or(t("somme de contrôle de mire.exe introuvable"))?;
     if hex(&sha256(&bytes)?) != expected {
-        return Err("le fichier téléchargé est abîmé (somme de contrôle différente)".into());
+        return Err(t("le fichier téléchargé est abîmé (somme de contrôle différente)").into());
     }
     if !bytes.starts_with(b"MZ") {
-        return Err("le fichier téléchargé n'est pas un programme Windows".into());
+        return Err(t("le fichier téléchargé n'est pas un programme Windows").into());
     }
 
     let new = with_suffix(exe, ".new");
@@ -119,7 +134,10 @@ fn denied(e: std::io::Error, exe: &Path) -> String {
         .parent()
         .map(|d| d.display().to_string())
         .unwrap_or_default();
-    format!("impossible de remplacer mire.exe dans « {dir} » ({e})")
+    tf(
+        "impossible de remplacer mire.exe dans « {} » ({})",
+        &[&dir, &e],
+    )
 }
 
 fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
@@ -155,8 +173,9 @@ fn sha256(data: &[u8]) -> Result<[u8; 32], String> {
         )
     };
     if status != 0 {
-        return Err(format!(
-            "calcul de la somme de contrôle impossible (0x{status:08X})"
+        return Err(tf(
+            "calcul de la somme de contrôle impossible ({})",
+            &[&format!("0x{status:08X}")],
         ));
     }
     Ok(out)
@@ -182,10 +201,10 @@ impl Drop for Handle {
 fn last_error(what: &str) -> String {
     let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     match code {
-        12007 => "pas de connexion à Internet (serveur introuvable)".into(),
-        12002 => "GitHub ne répond pas (délai dépassé)".into(),
-        12029 | 12030 => "connexion à GitHub impossible".into(),
-        _ => format!("{what} : erreur réseau {code}"),
+        12007 => t("pas de connexion à Internet (serveur introuvable)").into(),
+        12002 => t("GitHub ne répond pas (délai dépassé)").into(),
+        12029 | 12030 => t("connexion à GitHub impossible").into(),
+        _ => tf("{} : erreur réseau {}", &[&what, &code]),
     }
 }
 
@@ -199,7 +218,7 @@ fn http_get(url: &str, headers: &[&str]) -> Result<Vec<u8>, String> {
         uc.dwUrlPathLength = u32::MAX;
         uc.dwExtraInfoLength = u32::MAX;
         if WinHttpCrackUrl(url_w.as_ptr(), 0, 0, &mut uc) == 0 {
-            return Err(format!("adresse invalide : {url}"));
+            return Err(tf("adresse invalide : {}", &[&url]));
         }
         let part = |p: *mut u16, n: u32| -> Vec<u16> {
             let mut v = std::slice::from_raw_parts(p, n as usize).to_vec();
@@ -230,7 +249,7 @@ fn http_get(url: &str, headers: &[&str]) -> Result<Vec<u8>, String> {
             0,
         ));
         if session.0.is_null() {
-            return Err(last_error("ouverture de la connexion"));
+            return Err(last_error(t("ouverture de la connexion")));
         }
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
         let connect = Handle(WinHttpConnect(session.0, host.as_ptr(), uc.nPort, 0));
@@ -248,7 +267,7 @@ fn http_get(url: &str, headers: &[&str]) -> Result<Vec<u8>, String> {
             if secure { WINHTTP_FLAG_SECURE } else { 0 },
         ));
         if request.0.is_null() {
-            return Err(last_error("requête"));
+            return Err(last_error(t("requête")));
         }
         let extra = wide(&headers.join("\r\n"));
         let (hdr, hdr_len) = if headers.is_empty() {
@@ -259,7 +278,7 @@ fn http_get(url: &str, headers: &[&str]) -> Result<Vec<u8>, String> {
         if WinHttpSendRequest(request.0, hdr, hdr_len, null(), 0, 0, 0) == 0
             || WinHttpReceiveResponse(request.0, null_mut()) == 0
         {
-            return Err(last_error("téléchargement"));
+            return Err(last_error(t("téléchargement")));
         }
 
         let mut status: u32 = 0;
@@ -274,9 +293,11 @@ fn http_get(url: &str, headers: &[&str]) -> Result<Vec<u8>, String> {
         );
         match status {
             200 => {}
-            404 => return Err("aucune version publiée pour l'instant".into()),
-            403 | 429 => return Err("GitHub limite les demandes, réessaie dans une heure".into()),
-            s => return Err(format!("réponse inattendue de GitHub ({s})")),
+            404 => return Err(t("aucune version publiée pour l'instant").into()),
+            403 | 429 => {
+                return Err(t("GitHub limite les demandes, réessaie dans une heure").into());
+            }
+            s => return Err(tf("réponse inattendue de GitHub ({})", &[&s])),
         }
 
         let mut body = Vec::new();
@@ -289,7 +310,7 @@ fn http_get(url: &str, headers: &[&str]) -> Result<Vec<u8>, String> {
                 break;
             }
             if body.len() + avail as usize > MAX_SIZE {
-                return Err("fichier trop gros".into());
+                return Err(t("fichier trop gros").into());
             }
             let start = body.len();
             body.resize(start + avail as usize, 0);
@@ -334,12 +355,16 @@ mod tests {
 
     #[test]
     fn release_json_is_read() {
-        let json = br#"{"tag_name":"v1.2.0","html_url":"https://example.org/r",
+        let json = br#"{"tag_name":"v1.2.0","html_url":"https://example.org/r","body":"<!-- mire:fr -->\n- Une nouveaut\u00e9\n<!-- mire:en -->",
             "assets":[{"name":"mire.exe","browser_download_url":"https://example.org/mire.exe"},
                       {"name":"SHA256SUMS.txt","browser_download_url":"https://example.org/s"}]}"#;
         let r = parse_release(json).unwrap();
         assert_eq!(r.version, "1.2.0");
         assert_eq!(r.exe_url, "https://example.org/mire.exe");
+        assert_eq!(
+            crate::changelog::from_release_notes(&r.notes, false),
+            vec!["Une nouveauté"]
+        );
         assert!(parse_release(br#"{"tag_name":"v1","assets":[]}"#).is_err());
     }
 
@@ -390,6 +415,7 @@ mod tests {
             page: String::new(),
             exe_url: format!("{base}/mire.exe"),
             sums_url: format!("{base}/bad.txt"),
+            notes: String::new(),
         };
         assert!(install(&bad, &exe).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ ancienne version");

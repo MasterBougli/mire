@@ -12,6 +12,24 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const HOST_CLASS: &str = "MireHostWindow";
 pub const OVERLAY_CLASS: &str = "MireOverlayWindow";
 pub const SETTINGS_TITLE: &str = "Mire — Réglages";
+/// Titre de la fenêtre de réglages quand l'interface est en anglais.
+pub const SETTINGS_TITLE_EN: &str = "Mire — Settings";
+/// Une mise à jour a été trouvée par la vérification en arrière-plan de l'overlay.
+pub const WM_MIRE_UPDATE_FOUND: u32 = WM_APP + 13;
+
+/// Titre de la fenêtre de réglages dans la langue de l'interface.
+pub fn settings_title() -> &'static str {
+    if crate::i18n::english() {
+        SETTINGS_TITLE_EN
+    } else {
+        SETTINGS_TITLE
+    }
+}
+
+/// Ce titre est-il celui de la fenêtre de réglages (dans une langue ou l'autre) ?
+pub fn is_settings_title(title: &str) -> bool {
+    title == SETTINGS_TITLE || title == SETTINGS_TITLE_EN
+}
 
 pub const WM_MIRE_TRAY: u32 = WM_APP + 1;
 pub const WM_MIRE_RELOAD: u32 = WM_APP + 10;
@@ -160,14 +178,21 @@ pub fn open_window_titles() -> Vec<String> {
     unsafe {
         EnumWindows(Some(titles_cb), &mut list as *mut Vec<String> as LPARAM);
     }
-    list.retain(|t| t != SETTINGS_TITLE && t != "Mire" && t != "Mire Overlay");
+    list.retain(|t| !is_settings_title(t) && t != "Mire" && t != "Mire Overlay");
     list.sort_by_key(|t| t.to_lowercase());
     list
 }
 
 pub fn find_settings() -> HWND {
-    let title = wide(SETTINGS_TITLE);
-    unsafe { FindWindowW(null(), title.as_ptr()) }
+    // La fenêtre peut être dans l'autre langue que ce processus (langue changée depuis).
+    for title in [SETTINGS_TITLE, SETTINGS_TITLE_EN] {
+        let title = wide(title);
+        let h = unsafe { FindWindowW(null(), title.as_ptr()) };
+        if !h.is_null() {
+            return h;
+        }
+    }
+    null_mut()
 }
 
 pub fn focus_window(hwnd: HWND) {
@@ -194,11 +219,15 @@ pub fn close_settings() {
 }
 
 pub fn spawn_self(arg: &str) {
+    spawn_self_with(&[arg]);
+}
+
+pub fn spawn_self_with(args: &[&str]) {
     use std::process::Stdio;
     if let Ok(exe) = std::env::current_exe() {
         // Sans hériter des entrées / sorties (le serveur MCP utilise les siennes).
         let _ = std::process::Command::new(exe)
-            .arg(arg)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

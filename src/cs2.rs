@@ -15,6 +15,7 @@
 //! l'arme ni les déplacements.
 
 use crate::config::*;
+use crate::i18n::{t, tf};
 
 const DICT: &[u8; 57] = b"ABCDEFGHJKLMNOPQRSTUVWXYZabcdefhijkmnopqrstuvwxyz23456789";
 
@@ -152,7 +153,7 @@ pub fn is_code(code: &str) -> bool {
 fn decode(code: &str) -> Result<Raw, String> {
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let invalid =
-        || "Code CS2 invalide : vérifie qu'il est complet et sans faute de frappe.".to_string();
+        || t("Code CS2 invalide : vérifie qu'il est complet et sans faute de frappe.").to_string();
     if code.len() == 46 && code.starts_with("CS") {
         let bytes = chars_to_bytes(&code[2..], 32).ok_or_else(invalid)?;
         if bytes[0] != checksum(&bytes) {
@@ -160,8 +161,9 @@ fn decode(code: &str) -> Result<Raw, String> {
         }
         return match bytes[1] {
             1 => decode_cs2_v1(&bytes),
-            v => Err(format!(
-                "Code CS2 d'une version inconnue ({v}) : il vient peut-être d'une mise à jour récente du jeu."
+            v => Err(tf(
+                "Code CS2 d'une version inconnue ({}) : il vient peut-être d'une mise à jour récente du jeu.",
+                &[&v],
             )),
         };
     }
@@ -175,7 +177,7 @@ fn decode(code: &str) -> Result<Raw, String> {
     let bytes = chars_to_bytes(&body, 18).ok_or_else(invalid)?;
     if bytes[0] != checksum(&bytes) {
         return Err(
-            "Ce code CSGO-… n'est pas un code de réticule (code de match ?) ou contient une faute de frappe."
+            t("Ce code CSGO-… n'est pas un code de réticule (code de match ?) ou contient une faute de frappe.")
                 .into(),
         );
     }
@@ -183,7 +185,7 @@ fn decode(code: &str) -> Result<Raw, String> {
         1 => Ok(decode_legacy_v1(&bytes)),
         3 => Ok(decode_pixels(&bytes, Format::LegacyV3)),
         4 => Ok(decode_pixels(&bytes, Format::LegacyV4)),
-        v => Err(format!("Code CS:GO d'une version inconnue ({v}).")),
+        v => Err(tf("Code CS:GO d'une version inconnue ({}).", &[&v])),
     }
 }
 
@@ -243,7 +245,7 @@ fn decode_pixels(b: &[u8], format: Format) -> Raw {
 fn decode_cs2_v1(b: &[u8]) -> Result<Raw, String> {
     let screen_h = u16::from_le_bytes([b[2], b[3]]);
     if screen_h == 0 {
-        return Err("Code CS2 invalide (hauteur d'écran nulle).".into());
+        return Err(t("Code CS2 invalide (hauteur d'écran nulle).").into());
     }
     let bits = u32::from_le_bytes([b[18], b[19], b[20], b[21]]);
     Ok(Raw {
@@ -312,8 +314,9 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
         // l'écart part de 4 unités (base 1200) auxquelles s'ajoute la valeur du code.
         let yres = |v: f32| v * screen_h / 480.0;
         let gap = (4.0 * screen_h / 1200.0 + r.gap).ceil();
-        notes.push(format!(
-            "Code de l'ancien format : tailles converties pour un écran de {screen_h} pixels de haut."
+        notes.push(tf(
+            "Code de l'ancien format : tailles converties pour un écran de {} pixels de haut.",
+            &[&screen_h],
         ));
         (
             gap,
@@ -325,9 +328,9 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
     } else {
         let k = screen_h / r.screen_h.max(240) as f32;
         if (k - 1.0).abs() > 0.01 {
-            notes.push(format!(
-                "Réticule créé pour un écran de {} pixels de haut, mis à l'échelle du tien ({screen_h}).",
-                r.screen_h
+            notes.push(tf(
+                "Réticule créé pour un écran de {} pixels de haut, mis à l'échelle du tien ({}).",
+                &[&r.screen_h, &screen_h],
             ));
         }
         (
@@ -342,7 +345,7 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
         )
     };
     let gap = if gap < 0.0 {
-        notes.push("Écart négatif ramené à 0 : les branches touchent le centre.".into());
+        notes.push(t("Écart négatif ramené à 0 : les branches touchent le centre.").into());
         0.0
     } else {
         gap
@@ -362,7 +365,9 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
         l
     };
     if r.outline_mode == 2 {
-        notes.push("Contour « moitié » de CS2 : rendu par un contour à moitié transparent.".into());
+        notes.push(
+            t("Contour « moitié » de CS2 : rendu par un contour à moitié transparent.").into(),
+        );
     }
 
     // CS:GO n'avait que des croix (le style ne change que leur comportement).
@@ -375,18 +380,18 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
     match shape {
         STYLE_DOT_ONLY => {}
         STYLE_DYNAMIC_CIRCLE | STYLE_STATIC_CIRCLE => {
-            notes.push("Cercle de CS2 : sa taille est approchée.".into());
+            notes.push(t("Cercle de CS2 : sa taille est approchée.").into());
             layers.push(style(Layer {
-                name: "Cercle".into(),
+                name: t("Cercle").into(),
                 radius: (gap + length / 2.0).max(2.0),
                 thickness,
                 ..Layer::new(LayerKind::Circle)
             }));
         }
         STYLE_STATIC_SQUARE => {
-            notes.push("Carré de CS2 : sa taille est approchée.".into());
+            notes.push(t("Carré de CS2 : sa taille est approchée.").into());
             layers.push(style(Layer {
-                name: "Carré".into(),
+                name: t("Carré").into(),
                 size: (2.0 * gap + thickness).max(2.0),
                 thickness,
                 ..Layer::new(LayerKind::Square)
@@ -396,11 +401,11 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
             if matches!(r.style, STYLE_DYNAMIC_QUAD | STYLE_STATIC_QUAD)
                 && r.format != Format::LegacyV1
             {
-                notes.push("Style « Quad » de CS2 : dessiné comme une croix.".into());
+                notes.push(t("Style « Quad » de CS2 : dessiné comme une croix.").into());
             }
             if length > 0.0 {
                 layers.push(style(Layer {
-                    name: "Croix".into(),
+                    name: t("Croix").into(),
                     length,
                     thickness,
                     gap,
@@ -426,14 +431,14 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
                 ..Animation::default()
             };
             notes.push(
-                "Style dynamique : Mire écarte les branches au clic gauche (sans suivre tes déplacements)."
+                t("Style dynamique : Mire écarte les branches au clic gauche (sans suivre tes déplacements).")
                     .into(),
             );
         }
     }
     if r.dot || shape == STYLE_DOT_ONLY {
         layers.push(style(Layer {
-            name: "Point".into(),
+            name: t("Point").into(),
             size: thickness.max(if shape == STYLE_DOT_ONLY { 2.0 } else { 1.0 }),
             ..Layer::new(LayerKind::Dot)
         }));
@@ -441,15 +446,15 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
     if layers.is_empty() {
         // Rien de visible (longueur nulle, pas de point) : on garde au moins un point.
         layers.push(style(Layer {
-            name: "Point".into(),
+            name: t("Point").into(),
             size: thickness,
             ..Layer::new(LayerKind::Dot)
         }));
-        notes.push("Ce code n'a ni branches ni point : Mire affiche un point.".into());
+        notes.push(t("Ce code n'a ni branches ni point : Mire affiche un point.").into());
     }
     (
         Profile {
-            name: "Réticule CS2".into(),
+            name: t("Réticule CS2").into(),
             layers,
             ..Default::default()
         },
@@ -463,8 +468,9 @@ fn to_profile(r: &Raw, screen_h: f32) -> (Profile, Vec<String>) {
 fn fit(v: f32, min: f32, max: f32, what: &str, notes: &mut Vec<String>) -> f32 {
     let r = v.round().clamp(min, max);
     if (r - v).abs() > 0.01 {
-        notes.push(format!(
-            "{what} : {v} devient {r} (CS2 accepte des pixels entiers de {min} à {max})."
+        notes.push(tf(
+            "{} : {} devient {} (CS2 accepte des pixels entiers de {} à {}).",
+            &[&what, &v, &r, &min, &max],
         ));
     }
     r
@@ -480,16 +486,16 @@ pub fn export(p: &Profile, screen_h: u32) -> Result<(String, Vec<String>), Strin
         .filter(|l| l.visible && l.opacity > 0.0)
         .map(|l| {
             l.with_single_color().ok_or_else(|| {
-                format!(
+                tf(
                     "« {} » a des branches de couleurs différentes : CS2 n'a qu'une couleur.",
-                    l.display_name()
+                    &[&l.display_name()],
                 )
             })
         })
         .collect::<Result<Vec<Layer>, String>>()?;
     let layers: Vec<&Layer> = owned.iter().collect();
     if layers.is_empty() {
-        return Err("Ce profil n'a aucun calque visible.".into());
+        return Err(t("Ce profil n'a aucun calque visible.").into());
     }
     let mut cross: Option<&Layer> = None;
     let mut dot: Option<&Layer> = None;
@@ -498,42 +504,54 @@ pub fn export(p: &Profile, screen_h: u32) -> Result<(String, Vec<String>), Strin
         match l.kind {
             LayerKind::Cross if cross.is_none() => cross = Some(l),
             LayerKind::Cross => {
-                return Err("CS2 n'a qu'une seule croix : garde un seul calque « Croix ».".into());
+                return Err(
+                    t("CS2 n'a qu'une seule croix : garde un seul calque « Croix ».").into(),
+                );
             }
             LayerKind::Dot if dot.is_none() => dot = Some(l),
-            LayerKind::Dot => return Err("CS2 n'a qu'un seul point central.".into()),
+            LayerKind::Dot => return Err(t("CS2 n'a qu'un seul point central.").into()),
             LayerKind::Circle => {
-                return Err(format!(
-                    "« {name} » est un cercle : Mire ne sait exporter vers CS2 que des croix et un point."
+                return Err(tf(
+                    "« {} » est un cercle : Mire ne sait exporter vers CS2 que des croix et un point.",
+                    &[&name],
                 ));
             }
             LayerKind::Square => {
-                return Err(format!(
-                    "« {name} » est un carré : Mire ne sait exporter vers CS2 que des croix et un point."
+                return Err(tf(
+                    "« {} » est un carré : Mire ne sait exporter vers CS2 que des croix et un point.",
+                    &[&name],
                 ));
             }
             LayerKind::Image => {
-                return Err(format!("« {name} » est une image : CS2 n'en accepte pas."));
+                return Err(tf("« {} » est une image : CS2 n'en accepte pas.", &[&name]));
+            }
+            LayerKind::Triangle | LayerKind::Diamond | LayerKind::Chevron | LayerKind::Arc => {
+                return Err(tf(
+                    "« {} » est une forme que CS2 n'a pas ({}).",
+                    &[name, &l.kind.label().to_lowercase()],
+                ));
             }
         }
         if l.offset_x.abs() > 0.01 || l.offset_y.abs() > 0.01 {
-            return Err(format!(
-                "« {name} » est décalé du centre : CS2 centre toujours le réticule."
+            return Err(tf(
+                "« {} » est décalé du centre : CS2 centre toujours le réticule.",
+                &[&name],
             ));
         }
         if l.rotation.rem_euclid(360.0) > 0.01 {
-            return Err(format!(
-                "« {name} » est tourné : CS2 ne sait pas tourner le réticule."
+            return Err(tf(
+                "« {} » est tourné : CS2 ne sait pas tourner le réticule.",
+                &[&name],
             ));
         }
     }
     let main = cross.or(dot).expect("au moins un calque");
     if let (Some(c), Some(d)) = (cross, dot) {
         if c.color != d.color {
-            return Err("CS2 n'a qu'une couleur pour tout le réticule : donne la même couleur à la croix et au point.".into());
+            return Err(t("CS2 n'a qu'une couleur pour tout le réticule : donne la même couleur à la croix et au point.").into());
         }
         if (c.opacity - d.opacity).abs() > 0.01 {
-            notes.push("CS2 n'a qu'une opacité : celle de la croix est utilisée.".into());
+            notes.push(t("CS2 n'a qu'une opacité : celle de la croix est utilisée.").into());
         }
     }
 
@@ -556,7 +574,7 @@ pub fn export(p: &Profile, screen_h: u32) -> Result<(String, Vec<String>), Strin
             (main.outline_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
         ];
         if (main.outline_thickness - 1.0).abs() > 0.01 {
-            notes.push("CS2 dessine toujours un contour de 1 pixel.".into());
+            notes.push(t("CS2 dessine toujours un contour de 1 pixel.").into());
         }
     }
     match cross {
@@ -566,21 +584,21 @@ pub fn export(p: &Profile, screen_h: u32) -> Result<(String, Vec<String>), Strin
                 [true, true, true, true] => false,
                 [false, true, true, true] => true,
                 _ => {
-                    return Err(format!(
+                    return Err(tf(
                         "« {} » n'a pas toutes ses branches : CS2 ne sait masquer que celle du haut (croix en T).",
-                        c.name
+                        &[&c.name],
                     ));
                 }
             };
-            r.gap = fit(c.gap, -3840.0, 3840.0, "Écart", &mut notes);
-            r.length = fit(c.length, 0.0, 255.0, "Longueur", &mut notes);
-            r.thickness = fit(c.thickness, 1.0, 32.0, "Épaisseur", &mut notes);
+            r.gap = fit(c.gap, -3840.0, 3840.0, t("Écart"), &mut notes);
+            r.length = fit(c.length, 0.0, 255.0, t("Longueur"), &mut notes);
+            r.thickness = fit(c.thickness, 1.0, 32.0, t("Épaisseur"), &mut notes);
             if let Some(d) = dot {
                 r.dot = true;
                 if (d.size - r.thickness).abs() > 0.5 {
-                    notes.push(format!(
+                    notes.push(tf(
                         "Dans CS2, le point a l'épaisseur des branches ({} px).",
-                        r.thickness
+                        &[&r.thickness],
                     ));
                 }
             }
@@ -589,14 +607,17 @@ pub fn export(p: &Profile, screen_h: u32) -> Result<(String, Vec<String>), Strin
             let d = dot.expect("un point");
             r.style = STYLE_DOT_ONLY;
             r.dot = true;
-            r.thickness = fit(d.size, 1.0, 32.0, "Taille du point", &mut notes);
+            r.thickness = fit(d.size, 1.0, 32.0, t("Taille du point"), &mut notes);
         }
     }
-    if layers.iter().any(|l| l.anim.effect != Effect::None) {
+    if layers.iter().any(|l| l.is_animated()) {
         notes.push(
-            "Les animations ne passent pas dans CS2 : le code contient le réticule au repos."
+            t("Les animations ne passent pas dans CS2 : le code contient le réticule au repos.")
                 .into(),
         );
+    }
+    if layers.iter().any(|l| l.glow) {
+        notes.push(t("Le halo lumineux ne passe pas dans CS2.").into());
     }
     Ok((encode_cs2_v1(&r), notes))
 }

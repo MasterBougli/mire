@@ -1,5 +1,6 @@
 //! Modèle de données : calques, profils, options et persistance JSON.
 
+use crate::i18n::{Lang, t, tf};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -29,6 +30,89 @@ pub const SWATCHES: [Rgb; 9] = [
     BLACK,
 ];
 
+/// Palette des couleurs en accès rapide : la palette habituelle, ou des couleurs qui
+/// restent faciles à distinguer pour chaque type de daltonisme.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Palette {
+    #[default]
+    Standard,
+    /// Rouge et vert confondus (protanopie, deutéranopie).
+    RedGreen,
+    /// Bleu et jaune confondus (tritanopie).
+    BlueYellow,
+    /// Contraste maximal, lisible même sans les couleurs.
+    Contrast,
+}
+
+impl Palette {
+    pub const ALL: [Palette; 4] = [
+        Palette::Standard,
+        Palette::RedGreen,
+        Palette::BlueYellow,
+        Palette::Contrast,
+    ];
+    pub fn label(self) -> &'static str {
+        t(match self {
+            Palette::Standard => "Habituelle",
+            Palette::RedGreen => "Daltonisme rouge-vert (protanopie, deutéranopie)",
+            Palette::BlueYellow => "Daltonisme bleu-jaune (tritanopie)",
+            Palette::Contrast => "Contraste élevé",
+        })
+    }
+    pub fn help(self) -> &'static str {
+        t(match self {
+            Palette::Standard => "Les couleurs classiques des réticules.",
+            Palette::RedGreen => {
+                "Sans rouge ni vert purs : du jaune, de l'orange, du bleu et du rose, qui restent bien distincts."
+            }
+            Palette::BlueYellow => {
+                "Sans bleu ni jaune purs : du rouge, du rose et du turquoise, qui restent bien distincts."
+            }
+            Palette::Contrast => {
+                "Des couleurs très claires qui tranchent sur tous les décors, même vues en nuances de gris."
+            }
+        })
+    }
+    pub fn colors(self) -> [Rgb; 9] {
+        match self {
+            Palette::Standard => SWATCHES,
+            Palette::RedGreen => [
+                WHITE,
+                YELLOW,
+                [255, 176, 0],
+                CYAN,
+                [86, 180, 233],
+                [40, 120, 255],
+                PINK,
+                [255, 140, 220],
+                BLACK,
+            ],
+            Palette::BlueYellow => [
+                WHITE,
+                RED,
+                [255, 105, 180],
+                [255, 150, 60],
+                CYAN,
+                [0, 200, 160],
+                [120, 220, 255],
+                [200, 200, 200],
+                BLACK,
+            ],
+            Palette::Contrast => [
+                WHITE,
+                YELLOW,
+                GREEN_YELLOW,
+                CYAN,
+                GREEN,
+                [255, 200, 0],
+                [200, 200, 200],
+                [60, 60, 60],
+                BLACK,
+            ],
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Calques
 // ---------------------------------------------------------------------------
@@ -41,24 +125,46 @@ pub enum LayerKind {
     Circle,
     Square,
     Image,
+    Triangle,
+    /// Losange : largeur `size`, hauteur `length`.
+    Diamond,
+    /// Chevron (un « V » retourné) : la pointe est au centre, à `gap` pixels.
+    Chevron,
+    /// Arcs de cercle : `segments` arcs de `arc_span` degrés répartis sur le cercle.
+    Arc,
 }
 
 impl LayerKind {
-    pub const ALL: [LayerKind; 5] = [
+    pub const ALL: [LayerKind; 9] = [
         LayerKind::Cross,
         LayerKind::Dot,
         LayerKind::Circle,
         LayerKind::Square,
+        LayerKind::Triangle,
+        LayerKind::Diamond,
+        LayerKind::Chevron,
+        LayerKind::Arc,
         LayerKind::Image,
     ];
     pub fn label(self) -> &'static str {
-        match self {
+        t(match self {
             LayerKind::Cross => "Croix",
             LayerKind::Dot => "Point",
             LayerKind::Circle => "Cercle",
             LayerKind::Square => "Carré",
             LayerKind::Image => "Image",
-        }
+            LayerKind::Triangle => "Triangle",
+            LayerKind::Diamond => "Losange",
+            LayerKind::Chevron => "Chevron",
+            LayerKind::Arc => "Arcs de cercle",
+        })
+    }
+    /// Formes dessinées comme des polygones (triangle, losange, chevron).
+    pub fn is_polygon(self) -> bool {
+        matches!(
+            self,
+            LayerKind::Triangle | LayerKind::Diamond | LayerKind::Chevron
+        )
     }
 }
 
@@ -74,10 +180,12 @@ pub enum Effect {
     Rainbow,
     Appear,
     Disappear,
+    /// Le calque passe de sa couleur à la couleur de l'animation (`color`).
+    Color,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 9] = [
+    pub const ALL: [Effect; 10] = [
         Effect::None,
         Effect::Spread,
         Effect::Move,
@@ -85,11 +193,12 @@ impl Effect {
         Effect::Rotate,
         Effect::Blink,
         Effect::Rainbow,
+        Effect::Color,
         Effect::Appear,
         Effect::Disappear,
     ];
     pub fn label(self) -> &'static str {
-        match self {
+        t(match self {
             Effect::None => "Aucune",
             Effect::Spread => "Écartement",
             Effect::Move => "Déplacement",
@@ -97,12 +206,13 @@ impl Effect {
             Effect::Rotate => "Rotation",
             Effect::Blink => "Clignotement",
             Effect::Rainbow => "Arc-en-ciel",
+            Effect::Color => "Changement de couleur",
             Effect::Appear => "Apparition",
             Effect::Disappear => "Disparition",
-        }
+        })
     }
     pub fn help(self) -> &'static str {
-        match self {
+        t(match self {
             Effect::None => "Le calque reste fixe.",
             Effect::Spread => {
                 "Les branches (ou le rayon) s'écartent puis reviennent, comme l'imprécision au tir."
@@ -112,9 +222,10 @@ impl Effect {
             Effect::Rotate => "Le calque tourne sur lui-même.",
             Effect::Blink => "Le calque clignote.",
             Effect::Rainbow => "La couleur du calque fait le tour du cercle chromatique.",
+            Effect::Color => "Le calque passe de sa couleur à une autre, puis revient.",
             Effect::Appear => "Le calque n'est visible que pendant le déclencheur.",
             Effect::Disappear => "Le calque disparaît pendant le déclencheur.",
-        }
+        })
     }
     /// Effets qui ont besoin d'un déclencheur « maintenu » pour avoir du sens.
     pub fn needs_hold(self) -> bool {
@@ -140,12 +251,12 @@ impl Trigger {
         Trigger::KeyHeld,
     ];
     pub fn label(self) -> &'static str {
-        match self {
+        t(match self {
             Trigger::Always => "En boucle (permanent)",
             Trigger::LeftHeld => "Clic gauche maintenu (tir)",
             Trigger::RightHeld => "Clic droit maintenu (visée)",
             Trigger::KeyHeld => "Touche maintenue (clavier)",
-        }
+        })
     }
 }
 
@@ -171,20 +282,20 @@ pub enum Curve {
 impl Curve {
     pub const ALL: [Curve; 4] = [Curve::Smooth, Curve::Linear, Curve::Snap, Curve::Bounce];
     pub fn label(self) -> &'static str {
-        match self {
+        t(match self {
             Curve::Smooth => "Douce",
             Curve::Linear => "Linéaire",
             Curve::Snap => "Coup sec",
             Curve::Bounce => "Rebond",
-        }
+        })
     }
     pub fn help(self) -> &'static str {
-        match self {
+        t(match self {
             Curve::Smooth => "Démarre et s'arrête en douceur.",
             Curve::Linear => "Vitesse constante.",
             Curve::Snap => "Part très vite puis ralentit, comme un coup de recul.",
             Curve::Bounce => "Dépasse légèrement la cible puis revient, comme un ressort.",
-        }
+        })
     }
     /// Valeur maximale atteinte par la courbe (le rebond dépasse 1).
     pub fn max_value(self) -> f32 {
@@ -220,6 +331,8 @@ pub struct Animation {
     pub delay_ms: f32,
     /// Touche du déclencheur « touche maintenue » (code de touche virtuelle Windows).
     pub key: u32,
+    /// Couleur visée par l'effet « changement de couleur ».
+    pub color: Rgb,
 }
 
 impl Default for Animation {
@@ -240,6 +353,7 @@ impl Default for Animation {
             curve: Curve::Smooth,
             delay_ms: 0.0,
             key: 0x11,
+            color: RED,
         }
     }
 }
@@ -286,7 +400,24 @@ pub struct Layer {
     pub rotation: f32,
     pub antialias: bool,
     pub anim: Animation,
+    /// Animations supplémentaires, jouées en même temps que `anim`.
+    pub extra_anims: Vec<Animation>,
+    /// Halo lumineux autour de la forme.
+    pub glow: bool,
+    /// Largeur du halo en pixels.
+    pub glow_size: f32,
+    pub glow_opacity: f32,
+    /// Faux : le halo prend la couleur de la forme. Vrai : il prend `glow_color`.
+    pub glow_custom: bool,
+    pub glow_color: Rgb,
+    /// Nombre d'arcs (calques « Arcs de cercle »).
+    pub segments: u32,
+    /// Étendue de chaque arc en degrés.
+    pub arc_span: f32,
 }
+
+/// Nombre maximal d'animations sur un calque.
+pub const MAX_ANIMS: usize = 4;
 
 impl Default for Layer {
     fn default() -> Self {
@@ -318,6 +449,14 @@ impl Default for Layer {
             rotation: 0.0,
             antialias: false,
             anim: Animation::default(),
+            extra_anims: Vec::new(),
+            glow: false,
+            glow_size: 4.0,
+            glow_opacity: 0.8,
+            glow_custom: false,
+            glow_color: CYAN,
+            segments: 4,
+            arc_span: 50.0,
         }
     }
 }
@@ -345,7 +484,80 @@ impl Layer {
                 l.outline = false;
                 l.antialias = true;
             }
+            LayerKind::Triangle => {
+                l.size = 14.0;
+                l.thickness = 1.5;
+                l.antialias = true;
+            }
+            LayerKind::Diamond => {
+                l.size = 14.0;
+                l.length = 14.0;
+                l.thickness = 1.5;
+                l.antialias = true;
+            }
+            LayerKind::Chevron => {
+                l.size = 14.0;
+                l.length = 7.0;
+                l.thickness = 2.0;
+                l.gap = 0.0;
+                l.antialias = true;
+            }
+            LayerKind::Arc => {
+                l.radius = 10.0;
+                l.thickness = 2.0;
+                l.antialias = true;
+            }
         }
+        l
+    }
+
+    /// Toutes les animations du calque, la principale d'abord.
+    pub fn anims(&self) -> impl Iterator<Item = &Animation> {
+        std::iter::once(&self.anim).chain(self.extra_anims.iter())
+    }
+
+    /// Animations qui font vraiment quelque chose.
+    pub fn active_anims(&self) -> impl Iterator<Item = &Animation> {
+        self.anims().filter(|a| a.effect != Effect::None)
+    }
+
+    pub fn anim_count(&self) -> usize {
+        1 + self.extra_anims.len()
+    }
+
+    pub fn anim_mut(&mut self, i: usize) -> Option<&mut Animation> {
+        if i == 0 {
+            Some(&mut self.anim)
+        } else {
+            self.extra_anims.get_mut(i - 1)
+        }
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.active_anims().next().is_some()
+    }
+
+    /// Retire une animation ; la suivante prend sa place.
+    pub fn remove_anim(&mut self, i: usize) {
+        if i == 0 {
+            self.anim = if self.extra_anims.is_empty() {
+                Animation {
+                    effect: Effect::None,
+                    ..self.anim.clone()
+                }
+            } else {
+                self.extra_anims.remove(0)
+            };
+        } else if i <= self.extra_anims.len() {
+            self.extra_anims.remove(i - 1);
+        }
+    }
+
+    /// Le calque sans aucune animation (réticule au repos).
+    pub fn still(&self) -> Layer {
+        let mut l = self.clone();
+        l.anim.effect = Effect::None;
+        l.extra_anims.clear();
         l
     }
 
@@ -387,7 +599,7 @@ impl Layer {
             .filter(|&i| self.arms[i])
             .map(|i| {
                 let mut l = self.clone();
-                l.name = format!("{base} · {}", ARM_NAMES[i].to_lowercase());
+                l.name = format!("{base} · {}", t(ARM_NAMES[i]).to_lowercase());
                 l.color = self.arm_color(i);
                 l.arm_colors = None;
                 l.arms = [false; 4];
@@ -421,16 +633,19 @@ pub struct Profile {
     /// Jeux associés (morceaux de titre de fenêtre) : le profil s'active tout seul
     /// quand l'une de ces fenêtres passe au premier plan.
     pub games: Vec<String>,
+    /// Dossier dans lequel le profil est rangé (vide : aucun).
+    pub folder: String,
 }
 
 impl Default for Profile {
     fn default() -> Self {
         Self {
-            name: "Défaut".into(),
+            name: t("Défaut").into(),
             layers: crate::presets::default_layers(),
             offset_x: 0,
             offset_y: 0,
             games: Vec::new(),
+            folder: String::new(),
         }
     }
 }
@@ -446,12 +661,12 @@ impl Profile {
     ) -> Result<(Profile, Vec<String>), String> {
         let trimmed = code.trim();
         if trimmed.is_empty() {
-            return Err("Colle d'abord un code.".into());
+            return Err(t("Colle d'abord un code.").into());
         }
         if trimmed.starts_with(SHARE_PREFIX) {
             return Profile::from_code(trimmed)
                 .map(|p| (p, Vec::new()))
-                .ok_or_else(|| "Code Mire invalide ou incomplet.".to_string());
+                .ok_or_else(|| t("Code Mire invalide ou incomplet.").to_string());
         }
         if crate::cs2::is_code(trimmed) {
             return crate::cs2::import(trimmed, screen_h);
@@ -476,7 +691,7 @@ impl Profile {
             .ok()?;
         let mut p: Profile = serde_json::from_slice(&bytes).ok()?;
         if p.name.trim().is_empty() {
-            p.name = "Profil importé".into();
+            p.name = t("Profil importé").into();
         }
         Some(p)
     }
@@ -499,12 +714,12 @@ pub enum AdsMode {
 impl AdsMode {
     pub const ALL: [AdsMode; 4] = [AdsMode::Off, AdsMode::Hold, AdsMode::Toggle, AdsMode::Swap];
     pub fn label(self) -> &'static str {
-        match self {
+        t(match self {
             AdsMode::Off => "Désactivé",
             AdsMode::Hold => "Masquer tant que le clic droit est maintenu",
             AdsMode::Toggle => "Masquer / afficher à chaque clic droit",
             AdsMode::Swap => "Afficher un autre profil tant que le clic droit est maintenu",
-        }
+        })
     }
 }
 
@@ -546,7 +761,8 @@ impl Hotkey {
             s.push_str("Alt + ");
         }
         if self.shift {
-            s.push_str("Maj + ");
+            s.push_str(t("Maj"));
+            s.push_str(" + ");
         }
         if self.win {
             s.push_str("Win + ");
@@ -560,34 +776,34 @@ pub fn vk_name(vk: u32) -> String {
     match vk {
         0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).unwrap_or('?').to_string(),
         0x70..=0x87 => format!("F{}", vk - 0x6F),
-        0x60..=0x69 => format!("Pavé {}", vk - 0x60),
+        0x60..=0x69 => tf("Pavé {}", &[&(vk - 0x60)]),
         0x25 => "←".into(),
         0x26 => "↑".into(),
         0x27 => "→".into(),
         0x28 => "↓".into(),
-        0x20 => "Espace".into(),
-        0x10 => "Maj".into(),
+        0x20 => t("Espace").into(),
+        0x10 => t("Maj").into(),
         0x11 => "Ctrl".into(),
         0x12 => "Alt".into(),
-        0x14 => "Verr. maj".into(),
-        0x0D => "Entrée".into(),
+        0x14 => t("Verr. maj").into(),
+        0x0D => t("Entrée").into(),
         0x09 => "Tab".into(),
-        0x2D => "Inser".into(),
-        0x2E => "Suppr".into(),
-        0x24 => "Début".into(),
-        0x23 => "Fin".into(),
-        0x21 => "Page préc.".into(),
-        0x22 => "Page suiv.".into(),
-        0x6A => "Pavé *".into(),
-        0x6B => "Pavé +".into(),
-        0x6D => "Pavé -".into(),
-        0x6E => "Pavé .".into(),
-        0x6F => "Pavé /".into(),
+        0x2D => t("Inser").into(),
+        0x2E => t("Suppr").into(),
+        0x24 => t("Début").into(),
+        0x23 => t("Fin").into(),
+        0x21 => t("Page préc.").into(),
+        0x22 => t("Page suiv.").into(),
+        0x6A => tf("Pavé {}", &[&"*"]),
+        0x6B => tf("Pavé {}", &[&"+"]),
+        0x6D => tf("Pavé {}", &[&"-"]),
+        0x6E => tf("Pavé {}", &[&"."]),
+        0x6F => tf("Pavé {}", &[&"/"]),
         0xBB => "+".into(),
         0xBC => ",".into(),
         0xBD => "-".into(),
         0xBE => ".".into(),
-        _ => format!("Touche 0x{vk:02X}"),
+        _ => tf("Touche {}", &[&format!("0x{vk:02X}")]),
     }
 }
 
@@ -632,12 +848,32 @@ pub struct Options {
     /// Changer de profil avec les touches d'arme, quand le jeu est au premier plan.
     pub weapon_keys_on: bool,
     pub weapon_keys: Vec<WeaponKey>,
-    /// Demander à GitHub s'il existe une nouvelle version à l'ouverture des réglages.
+    /// Demander à GitHub s'il existe une nouvelle version : à l'ouverture des réglages,
+    /// puis de temps en temps tant que Mire tourne.
     pub check_updates: bool,
     /// Afficher brièvement le nom du profil à l'écran quand il change.
     pub show_profile_name: bool,
     /// Image de fond de l'aperçu (capture d'écran d'un jeu), fond n° 4.
     pub preview_image: String,
+    /// Langue de l'interface.
+    pub language: Lang,
+    /// Couleurs proposées en accès rapide.
+    pub palette: Palette,
+    /// Garder automatiquement d'anciennes versions de la configuration.
+    pub backups: bool,
+    /// Dernière version de Mire dont les nouveautés ont été affichées.
+    #[serde(default)]
+    pub last_seen_version: String,
+    /// L'assistant du premier lancement a été vu (vrai aussi pour les configurations
+    /// d'avant la version 1.4, qui n'ont pas ce champ).
+    #[serde(default = "yes")]
+    pub onboarded: bool,
+    /// Dernière mise à jour annoncée par une notification (une seule fois par version).
+    pub update_seen: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Options {
@@ -659,6 +895,13 @@ impl Default for Options {
             check_updates: true,
             show_profile_name: true,
             preview_image: String::new(),
+            language: Lang::Auto,
+            palette: Palette::Standard,
+            backups: true,
+            // Nouvelle installation : rien à annoncer, mais l'assistant reste à voir.
+            last_seen_version: env!("CARGO_PKG_VERSION").into(),
+            onboarded: false,
+            update_seen: String::new(),
         }
     }
 }
@@ -723,11 +966,11 @@ impl Config {
         if portable == Self::is_portable() {
             return Ok(());
         }
-        let user = Self::user_path().ok_or("dossier %APPDATA% introuvable")?;
+        let user = Self::user_path().ok_or(t("dossier %APPDATA% introuvable"))?;
         if portable {
             let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
             std::fs::write(Self::portable_path(), json)
-                .map_err(|e| format!("le dossier de Mire n'est pas modifiable ({e})"))
+                .map_err(|e| tf("le dossier de Mire n'est pas modifiable ({})", &[&e]))
         } else {
             if let Some(dir) = user.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -801,6 +1044,44 @@ impl Config {
         self.profiles.iter().position(|p| p.name == name)
     }
 
+    /// Dossiers de profils, dans l'ordre où ils apparaissent.
+    pub fn folders(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for p in &self.profiles {
+            let f = p.folder.trim();
+            if !f.is_empty() && !v.iter().any(|x| x == f) {
+                v.push(f.to_string());
+            }
+        }
+        v
+    }
+
+    /// Profils dans l'ordre d'affichage : ceux sans dossier, puis dossier par dossier.
+    /// Les raccourcis « profil suivant / précédent » suivent le même ordre.
+    pub fn display_order(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.profiles.len())
+            .filter(|&i| self.profiles[i].folder.trim().is_empty())
+            .collect();
+        for f in self.folders() {
+            v.extend((0..self.profiles.len()).filter(|&i| self.profiles[i].folder.trim() == f));
+        }
+        v
+    }
+
+    /// Le profil correspond-il à la recherche ? (nom, dossier ou jeu associé)
+    pub fn profile_matches(&self, i: usize, query: &str) -> bool {
+        let q = fold(query);
+        if q.is_empty() {
+            return true;
+        }
+        let Some(p) = self.profiles.get(i) else {
+            return false;
+        };
+        fold(&p.name).contains(&q)
+            || fold(&p.folder).contains(&q)
+            || p.games.iter().any(|g| fold(g).contains(&q))
+    }
+
     /// Profil associé à une fenêtre, d'après les jeux de chaque profil.
     pub fn profile_for_window(&self, title: &str) -> Option<usize> {
         if title.is_empty() {
@@ -839,6 +1120,23 @@ impl Config {
         let i = self.active.min(self.profiles.len() - 1);
         &mut self.profiles[i]
     }
+}
+
+/// Texte en minuscules et sans accents, pour chercher sans se soucier de la casse.
+pub fn fold(s: &str) -> String {
+    s.trim()
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .map(|c| match c {
+            'à' | 'â' | 'ä' => 'a',
+            'ç' => 'c',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' => 'i',
+            'ô' | 'ö' => 'o',
+            'ù' | 'û' | 'ü' => 'u',
+            c => c,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -940,5 +1238,62 @@ mod tests {
         assert!(c.options.check_updates);
         assert!(!c.options.weapon_keys_on);
         assert_eq!(c.options.ads_mode, AdsMode::Hold);
+        // Ancienne installation : pas d'assistant, mais les nouveautés sont à montrer.
+        assert!(c.options.onboarded);
+        assert!(c.options.last_seen_version.is_empty());
+        assert!(c.options.backups);
+        // Nouvelle installation : l'assistant, sans liste de nouveautés.
+        let new = Config::default();
+        assert!(!new.options.onboarded);
+        assert_eq!(new.options.last_seen_version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn profiles_are_grouped_by_folder_and_searchable() {
+        let mut c = cfg();
+        c.profiles.push(Profile {
+            name: "Opérateur".into(),
+            folder: "Valorant".into(),
+            ..Default::default()
+        });
+        c.profiles.push(Profile {
+            name: "Libre".into(),
+            ..Default::default()
+        });
+        c.profiles[1].folder = "CS2".into();
+        // Défaut (0), CS (1, dossier CS2), Opérateur (2, Valorant), Libre (3).
+        assert_eq!(c.folders(), vec!["CS2", "Valorant"]);
+        assert_eq!(c.display_order(), vec![0, 3, 1, 2]);
+        assert!(c.profile_matches(2, "operat"));
+        assert!(c.profile_matches(2, "VALO"));
+        assert!(c.profile_matches(1, "counter"));
+        assert!(!c.profile_matches(0, "valo"));
+        assert!(c.profile_matches(0, "  "));
+    }
+
+    #[test]
+    fn a_layer_can_hold_several_animations() {
+        let mut l = Layer::new(LayerKind::Cross);
+        assert!(!l.is_animated());
+        l.anim.effect = Effect::Spread;
+        l.extra_anims.push(Animation {
+            effect: Effect::Color,
+            trigger: Trigger::KeyHeld,
+            ..Default::default()
+        });
+        assert_eq!(l.anim_count(), 2);
+        assert_eq!(l.active_anims().count(), 2);
+        // Retirer la première : la suivante prend sa place.
+        l.remove_anim(0);
+        assert_eq!(l.anim.effect, Effect::Color);
+        assert!(l.extra_anims.is_empty());
+        l.remove_anim(0);
+        assert!(!l.is_animated());
+        assert!(!l.still().is_animated());
+        // Les anciens fichiers n'ont pas ces champs.
+        let old: Layer =
+            serde_json::from_str(r#"{"kind":"Dot","anim":{"effect":"Pulse"}}"#).unwrap();
+        assert!(old.extra_anims.is_empty() && !old.glow);
+        assert_eq!(old.anim.effect, Effect::Pulse);
     }
 }

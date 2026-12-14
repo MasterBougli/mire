@@ -11,12 +11,15 @@
 //! compte (les touches d'arme seulement quand le jeu est au premier plan).
 
 use crate::config::*;
+use crate::i18n::{self, t, tf};
 use crate::render::{self, Animator, ImageCache, Input, LayerFx};
+use crate::update;
 use crate::win::*;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
@@ -42,6 +45,13 @@ const IDLE_GAME_ONLY: Duration = Duration::from_millis(150);
 /// Nom du profil à l'écran : affiché, puis effacé en fondu.
 const OSD_HOLD: Duration = Duration::from_millis(1100);
 const OSD_FADE: Duration = Duration::from_millis(400);
+/// Recherche de mise à jour : peu après le lancement, puis à cet intervalle.
+const UPDATE_FIRST: Duration = Duration::from_secs(30);
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Après un échec (pas de réseau au démarrage, par exemple).
+const UPDATE_RETRY: Duration = Duration::from_secs(15 * 60);
+/// Clic sur la bulle de notification (NIN_BALLOONUSERCLICK).
+const NIN_BALLOON_CLICK: u32 = WM_USER + 5;
 
 const BUTTON_FLAGS: u16 = (RI_MOUSE_LEFT_BUTTON_DOWN
     | RI_MOUSE_LEFT_BUTTON_UP
@@ -59,6 +69,7 @@ const HK_OPEN: i32 = 4;
 const ID_OPEN: usize = 1;
 const ID_TOGGLE: usize = 2;
 const ID_QUIT: usize = 3;
+const ID_UPDATE: usize = 4;
 const ID_PROFILE: usize = 100;
 
 enum Ev {
@@ -75,7 +86,44 @@ enum Ev {
     SuspendHotkeys(bool),
     DisplayChange,
     TaskbarCreated,
+    /// La vérification en arrière-plan a trouvé une version plus récente.
+    UpdateFound,
     Quit,
+}
+
+/// Version plus récente trouvée sur GitHub par la vérification en arrière-plan.
+static UPDATE_FOUND: Mutex<Option<String>> = Mutex::new(None);
+/// Suit l'option « Vérifier automatiquement les mises à jour ».
+static UPDATE_CHECKS: AtomicBool = AtomicBool::new(false);
+
+/// Demande de temps en temps à GitHub s'il existe une version plus récente, tant que
+/// Mire tourne. Seul accès au réseau de l'overlay : une simple lecture de la page des
+/// versions, rien n'est envoyé. L'installation reste un choix fait dans les réglages.
+fn watch_updates(host: HWND) {
+    let host = host as usize;
+    std::thread::spawn(move || {
+        let mut next = Instant::now() + UPDATE_FIRST;
+        loop {
+            std::thread::sleep(Duration::from_secs(20));
+            if Instant::now() < next || !UPDATE_CHECKS.load(Ordering::Relaxed) {
+                continue;
+            }
+            next = Instant::now()
+                + match update::newer_release() {
+                    Ok(Some(rel)) => {
+                        if let Ok(mut found) = UPDATE_FOUND.lock() {
+                            *found = Some(rel.version);
+                        }
+                        unsafe {
+                            PostMessageW(host as HWND, WM_MIRE_UPDATE_FOUND, 0, 0);
+                        }
+                        UPDATE_EVERY
+                    }
+                    Ok(None) => UPDATE_EVERY,
+                    Err(_) => UPDATE_RETRY,
+                };
+        }
+    });
 }
 
 thread_local! {
@@ -110,6 +158,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_MIRE_RELOAD => push(Ev::Reload),
         WM_MIRE_OPEN_SETTINGS => push(Ev::OpenSettings),
         WM_MIRE_SUSPEND_HOTKEYS => push(Ev::SuspendHotkeys(wp != 0)),
+        WM_MIRE_UPDATE_FOUND => push(Ev::UpdateFound),
         WM_DISPLAYCHANGE => push(Ev::DisplayChange),
         WM_CLOSE => push(Ev::Quit),
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => push(Ev::TaskbarCreated),
@@ -192,8 +241,12 @@ unsafe fn receive_config(lp: LPARAM) -> bool {
         return false;
     };
     cfg.sanitize();
-    if save && cfg.save().is_err() {
-        return false;
+    if save {
+        // Un outil (le serveur MCP) remplace la configuration : l'ancienne est gardée.
+        crate::backup::before_external_change();
+        if cfg.save().is_err() {
+            return false;
+        }
     }
     push(Ev::Apply(Box::new(cfg)));
     true
@@ -342,6 +395,10 @@ struct Overlay {
     last_topmost: Instant,
     tray_icon: HICON,
     dib: Option<Dib>,
+    /// Version plus récente disponible (info-bulle et menu de l'icône).
+    update: Option<String>,
+    /// Version à annoncer par une bulle, et dernier essai : jamais pendant une partie.
+    pending_balloon: Option<(String, Instant)>,
 }
 
 impl Overlay {
@@ -390,12 +447,79 @@ impl Overlay {
             nid.hIcon = self.tray_icon;
             let mut tip = format!("Mire — {}", self.cfg.profile().name);
             if !self.cfg.options.visible {
-                tip.push_str(" (masqué)");
+                tip.push_str(t(" (masqué)"));
+            }
+            if let Some(v) = &self.update {
+                tip.push_str(&tf(" · mise à jour {} disponible", &[v]));
             }
             let w: Vec<u16> = tip.encode_utf16().take(nid.szTip.len() - 1).collect();
             nid.szTip[..w.len()].copy_from_slice(&w);
             Shell_NotifyIconW(action, &nid);
         }
+    }
+
+    /// Bulle de notification près de l'horloge.
+    fn balloon(&self, title: &str, text: &str) {
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.host;
+            nid.uID = 1;
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_USER;
+            nid.hBalloonIcon = self.tray_icon;
+            let w: Vec<u16> = title
+                .encode_utf16()
+                .take(nid.szInfoTitle.len() - 1)
+                .collect();
+            nid.szInfoTitle[..w.len()].copy_from_slice(&w);
+            let w: Vec<u16> = text.encode_utf16().take(nid.szInfo.len() - 1).collect();
+            nid.szInfo[..w.len()].copy_from_slice(&w);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    /// Une version plus récente vient d'être trouvée : info-bulle et menu tout de suite,
+    /// bulle une seule fois par version.
+    fn on_update_found(&mut self) {
+        let Some(version) = UPDATE_FOUND.lock().ok().and_then(|v| v.clone()) else {
+            return;
+        };
+        if !self.cfg.options.check_updates {
+            return;
+        }
+        if self.cfg.options.update_seen != version {
+            let now = Instant::now();
+            let asap = now.checked_sub(Duration::from_secs(10)).unwrap_or(now);
+            self.pending_balloon = Some((version.clone(), asap));
+        }
+        self.update = Some(version);
+        self.tray(NIM_MODIFY);
+    }
+
+    /// Annonce la mise à jour dès que le jeu n'est plus au premier plan (jamais en
+    /// pleine partie). Seul le titre de la fenêtre active est lu.
+    fn announce_update(&mut self, now: Instant) {
+        let Some((version, last)) = self.pending_balloon.clone() else {
+            return;
+        };
+        if now.duration_since(last) < Duration::from_secs(2) {
+            return;
+        }
+        if self.cfg.is_game_window(&window_title(foreground_window())) {
+            self.pending_balloon = Some((version, now));
+            return;
+        }
+        self.pending_balloon = None;
+        self.balloon(
+            &tf("Mire {} est disponible", &[&version]),
+            t("Clique ici pour voir les nouveautés et l'installer."),
+        );
+        // Retenu dans le fichier (sans écraser le reste) : une seule annonce par version.
+        let mut disk = Config::load();
+        disk.options.update_seen = version.clone();
+        let _ = disk.save();
+        self.cfg.options.update_seen = version;
     }
 
     fn present(&mut self, pm: &Pixmap) {
@@ -705,7 +829,7 @@ impl Overlay {
                 self.last_title = title;
             }
             self.game_focus =
-                self.last_title == SETTINGS_TITLE || self.cfg.is_game_window(&self.last_title);
+                is_settings_title(&self.last_title) || self.cfg.is_game_window(&self.last_title);
         }
         !self.cfg.options.game_only || self.game_focus
     }
@@ -721,6 +845,7 @@ impl Overlay {
         self.last_tick = now;
 
         let in_game = self.follow_foreground(now);
+        self.announce_update(now);
         let input = self.read_input();
         let presses = if self.raw_input {
             std::mem::take(&mut self.right_presses)
@@ -798,6 +923,12 @@ impl Overlay {
         let autostart_changed =
             new.options.start_with_windows != self.cfg.options.start_with_windows;
         let monitor_changed = new.options.monitor != self.cfg.options.monitor;
+        i18n::set(new.options.language);
+        UPDATE_CHECKS.store(new.options.check_updates, Ordering::Relaxed);
+        if !new.options.check_updates {
+            self.update = None;
+            self.pending_balloon = None;
+        }
         let games = |c: &Config| -> Vec<Vec<String>> {
             c.profiles.iter().map(|p| p.games.clone()).collect()
         };
@@ -860,10 +991,18 @@ impl Overlay {
         }
     }
 
+    /// Profil suivant ou précédent, dans l'ordre affiché (dossier par dossier).
     fn cycle_profile(&mut self, delta: i32) {
-        let n = self.cfg.profiles.len() as i32;
-        let i = (self.cfg.active as i32 + delta).rem_euclid(n) as usize;
-        self.select_profile(i);
+        let order = self.cfg.display_order();
+        let n = order.len() as i32;
+        if n == 0 {
+            return;
+        }
+        let at = order
+            .iter()
+            .position(|&i| i == self.cfg.active)
+            .unwrap_or(0) as i32;
+        self.select_profile(order[(at + delta).rem_euclid(n) as usize]);
     }
 
     /// Affiche le menu de l'icône de notification. Renvoie `false` pour quitter.
@@ -875,24 +1014,44 @@ impl Overlay {
                 let w = wide(text);
                 AppendMenuW(m, flags, id, w.as_ptr());
             };
-            add(menu, MF_STRING, ID_OPEN, "Ouvrir les réglages");
+            if let Some(v) = &self.update {
+                let label = tf("Mise à jour {} disponible…", &[v]);
+                add(menu, MF_STRING, ID_UPDATE, &label);
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            add(menu, MF_STRING, ID_OPEN, t("Ouvrir les réglages"));
             let checked = if self.cfg.options.visible {
                 MF_CHECKED
             } else {
                 MF_UNCHECKED
             };
-            add(menu, MF_STRING | checked, ID_TOGGLE, "Afficher le réticule");
-            for (i, p) in self.cfg.profiles.iter().enumerate() {
+            add(
+                menu,
+                MF_STRING | checked,
+                ID_TOGGLE,
+                t("Afficher le réticule"),
+            );
+            // Même ordre que la page Profils ; le dossier est rappelé devant le nom.
+            for i in self.cfg.display_order() {
+                let p = &self.cfg.profiles[i];
                 let checked = if i == self.cfg.active {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
                 };
-                add(sub, MF_STRING | checked, ID_PROFILE + i, &p.name);
+                let folder = p.folder.trim();
+                let label = if folder.is_empty() {
+                    p.name.clone()
+                } else {
+                    format!("{folder} › {}", p.name)
+                };
+                // « & » soulignerait la lettre suivante dans un menu Windows.
+                let label = label.replace('&', "&&");
+                add(sub, MF_STRING | checked, ID_PROFILE + i, &label);
             }
-            add(menu, MF_POPUP, sub as usize, "Profil");
+            add(menu, MF_POPUP, sub as usize, t("Profil"));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            add(menu, MF_STRING, ID_QUIT, "Quitter Mire");
+            add(menu, MF_STRING, ID_QUIT, t("Quitter Mire"));
             SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
 
             let mut pt = POINT { x: 0, y: 0 };
@@ -913,6 +1072,7 @@ impl Overlay {
         };
         match cmd {
             ID_OPEN => open_settings(),
+            ID_UPDATE => open_update_page(),
             ID_TOGGLE => self.toggle_visible(),
             ID_QUIT => return false,
             i if i >= ID_PROFILE => self.select_profile(i - ID_PROFILE),
@@ -927,6 +1087,7 @@ impl Overlay {
             Ev::Tray(m) => match m {
                 WM_LBUTTONUP => open_settings(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => return self.show_menu(),
+                NIN_BALLOON_CLICK => open_update_page(),
                 _ => {}
             },
             Ev::Hotkey(HK_TOGGLE) => self.toggle_visible(),
@@ -948,6 +1109,7 @@ impl Overlay {
                 self.dirty = true;
             }
             Ev::TaskbarCreated => self.tray(NIM_ADD),
+            Ev::UpdateFound => self.on_update_found(),
             Ev::Quit => return false,
         }
         true
@@ -959,6 +1121,17 @@ fn open_settings() {
     if h.is_null() {
         spawn_self("--settings");
     } else {
+        focus_window(h);
+    }
+}
+
+/// Ouvre les réglages sur la carte « Mises à jour » (nouveautés et bouton d'installation).
+fn open_update_page() {
+    let h = find_settings();
+    if h.is_null() {
+        spawn_self_with(&["--settings", "--show-update"]);
+    } else {
+        // Déjà ouverts : leur barre du haut signale aussi la mise à jour.
         focus_window(h);
     }
 }
@@ -1005,6 +1178,8 @@ pub fn run(open_settings_window: bool) {
     if !Config::path().exists() {
         let _ = cfg.save();
     }
+    i18n::set(cfg.options.language);
+    UPDATE_CHECKS.store(cfg.options.check_updates, Ordering::Relaxed);
 
     unsafe {
         let hinst = GetModuleHandleW(null());
@@ -1095,11 +1270,14 @@ pub fn run(open_settings_window: bool) {
             last_topmost: Instant::now(),
             tray_icon,
             dib: None,
+            update: None,
+            pending_balloon: None,
         };
         app.register_hotkeys();
         app.update_key_watch();
         app.tray(NIM_ADD);
         app.tick();
+        watch_updates(host);
 
         if open_settings_window && !start_minimized {
             spawn_self("--settings");

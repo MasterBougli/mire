@@ -6,6 +6,7 @@
 //! réticule est importé au repos, et exporté sans elles.
 
 use crate::config::*;
+use crate::i18n::{t, tf};
 use std::collections::HashMap;
 
 /// Couleurs prédéfinies du jeu, dans l'ordre de la clé `c` (8 = couleur personnalisée `u`).
@@ -32,7 +33,7 @@ impl Section<'_> {
                 .parse::<f32>()
                 .ok()
                 .filter(|x| x.is_finite())
-                .ok_or_else(|| format!("valeur « {v} » invalide pour la clé « {key} »")),
+                .ok_or_else(|| tf("valeur « {} » invalide pour la clé « {} »", &[&v, &key])),
         }
     }
 
@@ -50,12 +51,12 @@ impl Section<'_> {
         };
         let hex = hex.trim_start_matches('#');
         if hex.len() < 6 || !hex.is_char_boundary(6) {
-            return Err(format!("couleur personnalisée « {hex} » invalide"));
+            return Err(tf("couleur personnalisée « {} » invalide", &[&hex]));
         }
         let byte = |k: usize| u8::from_str_radix(&hex[k..k + 2], 16);
         match (byte(0), byte(2), byte(4)) {
             (Ok(r), Ok(g), Ok(b)) => Ok([r, g, b]),
-            _ => Err(format!("couleur personnalisée « {hex} » invalide")),
+            _ => Err(tf("couleur personnalisée « {} » invalide", &[&hex])),
         }
     }
 }
@@ -94,11 +95,11 @@ pub fn parse(code: &str) -> Result<Profile, String> {
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let tokens: Vec<&str> = code.split(';').filter(|t| !t.is_empty()).collect();
     let Some(first) = tokens.first() else {
-        return Err("Code vide.".into());
+        return Err(t("Code vide.").into());
     };
     if first.parse::<u32>().is_err() {
         return Err(
-            "Code non reconnu : colle un code Mire (MIRE1:…), Valorant (0;P;…) ou CS2 (CS… ou CSGO-…)."
+            t("Code non reconnu : colle un code Mire (MIRE1:…), Valorant (0;P;…) ou CS2 (CS… ou CSGO-…).")
                 .into(),
         );
     }
@@ -115,8 +116,9 @@ pub fn parse(code: &str) -> Result<Profile, String> {
             continue;
         }
         let Some(v) = tokens.get(i + 1) else {
-            return Err(format!(
-                "Code incomplet : la clé « {t} » n'a pas de valeur."
+            return Err(tf(
+                "Code incomplet : la clé « {} » n'a pas de valeur.",
+                &[&t],
             ));
         };
         if section == Some("P") {
@@ -145,8 +147,8 @@ pub fn parse(code: &str) -> Result<Profile, String> {
     let outer = lines(&s, "1", [2.0, 2.0, 10.0, 0.35], true)?;
     let inner = lines(&s, "0", [2.0, 6.0, 3.0, 0.8], true)?;
     for (ln, name) in [
-        (&outer, "Lignes extérieures"),
-        (&inner, "Lignes intérieures"),
+        (&outer, t("Lignes extérieures")),
+        (&inner, t("Lignes intérieures")),
     ] {
         if !ln.show || ln.thickness <= 0.0 || ln.opacity <= 0.0 {
             continue;
@@ -171,7 +173,7 @@ pub fn parse(code: &str) -> Result<Profile, String> {
             // Longueurs différentes : un calque pour les branches horizontales, un pour les verticales.
             if ln.length > 0.0 {
                 let l = Layer {
-                    name: format!("{name} (horizontales)"),
+                    name: tf("{} (horizontales)", &[&name]),
                     length: ln.length,
                     arms: [false, true, false, true],
                     ..base.clone()
@@ -180,7 +182,7 @@ pub fn parse(code: &str) -> Result<Profile, String> {
             }
             if ln.vertical > 0.0 {
                 let l = Layer {
-                    name: format!("{name} (verticales)"),
+                    name: tf("{} (verticales)", &[&name]),
                     length: ln.vertical,
                     arms: [true, false, true, false],
                     ..base
@@ -195,7 +197,7 @@ pub fn parse(code: &str) -> Result<Profile, String> {
         let opacity = s.num("a", 1.0)?.clamp(0.0, 1.0);
         if size > 0.0 && opacity > 0.0 {
             let dot = Layer {
-                name: "Point central".into(),
+                name: t("Point central").into(),
                 size,
                 ..Layer::new(LayerKind::Dot)
             };
@@ -205,11 +207,11 @@ pub fn parse(code: &str) -> Result<Profile, String> {
 
     if layers.is_empty() {
         return Err(
-            "Ce code ne contient aucun élément visible (lignes et point désactivés).".into(),
+            t("Ce code ne contient aucun élément visible (lignes et point désactivés).").into(),
         );
     }
     Ok(Profile {
-        name: "Réticule Valorant".into(),
+        name: t("Réticule Valorant").into(),
         layers,
         ..Default::default()
     })
@@ -229,7 +231,10 @@ struct LinesOut {
 fn fit(v: f32, min: f32, max: f32, what: &str, notes: &mut Vec<String>) -> String {
     let r = v.round().clamp(min, max);
     if (r - v).abs() > 0.01 {
-        notes.push(format!("{what} : {v} devient {r} (Valorant n'accepte que des valeurs entières de {min} à {max})."));
+        notes.push(tf(
+            "{} : {} devient {} (Valorant n'accepte que des valeurs entières de {} à {}).",
+            &[&what, &v, &r, &min, &max],
+        ));
     }
     format!("{r}")
 }
@@ -254,16 +259,16 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
         .filter(|l| l.visible && l.opacity > 0.0)
         .map(|l| {
             l.with_single_color().ok_or_else(|| {
-                format!(
+                tf(
                     "« {} » a des branches de couleurs différentes : Valorant n'a qu'une couleur.",
-                    l.display_name()
+                    &[&l.display_name()],
                 )
             })
         })
         .collect::<Result<Vec<Layer>, String>>()?;
     let layers: Vec<&Layer> = owned.iter().collect();
     let Some(first) = layers.first() else {
-        return Err("Ce profil n'a aucun calque visible.".into());
+        return Err(t("Ce profil n'a aucun calque visible.").into());
     };
 
     let mut groups: Vec<(LinesOut, [bool; 2])> = Vec::new(); // [horizontales, verticales]
@@ -272,34 +277,43 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
         let name = &l.name;
         match l.kind {
             LayerKind::Circle => {
-                return Err(format!("« {name} » est un cercle : Valorant n'en a pas."));
+                return Err(tf("« {} » est un cercle : Valorant n'en a pas.", &[&name]));
             }
             LayerKind::Square => {
-                return Err(format!("« {name} » est un carré : Valorant n'en a pas."));
+                return Err(tf("« {} » est un carré : Valorant n'en a pas.", &[&name]));
             }
             LayerKind::Image => {
-                return Err(format!(
-                    "« {name} » est une image : Valorant n'en accepte pas."
+                return Err(tf(
+                    "« {} » est une image : Valorant n'en accepte pas.",
+                    &[&name],
+                ));
+            }
+            LayerKind::Triangle | LayerKind::Diamond | LayerKind::Chevron | LayerKind::Arc => {
+                return Err(tf(
+                    "« {} » est une forme que Valorant n'a pas ({}).",
+                    &[name, &l.kind.label().to_lowercase()],
                 ));
             }
             _ => {}
         }
         if l.offset_x.abs() > 0.01 || l.offset_y.abs() > 0.01 {
-            return Err(format!(
-                "« {name} » est décalé du centre : Valorant centre toujours le réticule."
+            return Err(tf(
+                "« {} » est décalé du centre : Valorant centre toujours le réticule.",
+                &[&name],
             ));
         }
         if l.rotation.rem_euclid(360.0) > 0.01 {
-            return Err(format!(
-                "« {name} » est tourné : Valorant ne sait pas tourner le réticule."
+            return Err(tf(
+                "« {} » est tourné : Valorant ne sait pas tourner le réticule.",
+                &[&name],
             ));
         }
         if l.color != first.color {
-            return Err("Valorant n'a qu'une couleur pour tout le réticule : donne la même couleur à tous les calques.".into());
+            return Err(t("Valorant n'a qu'une couleur pour tout le réticule : donne la même couleur à tous les calques.").into());
         }
         if l.kind == LayerKind::Dot {
             if dot.is_some() {
-                return Err("Valorant n'a qu'un seul point central.".into());
+                return Err(t("Valorant n'a qu'un seul point central.").into());
             }
             dot = Some(l);
             continue;
@@ -309,9 +323,10 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
             [false, true, false, true] => (true, false),
             [true, false, true, false] => (false, true),
             _ => {
-                return Err(format!(
-                    "« {name} » n'a pas toutes ses branches : Valorant ne sait masquer que les \
-                     horizontales ou les verticales ensemble."
+                return Err(tf(
+                    "« {} » n'a pas toutes ses branches : Valorant ne sait masquer que les \
+                     horizontales ou les verticales ensemble.",
+                    &[&name],
                 ));
             }
         };
@@ -346,13 +361,18 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
         }
     }
     if groups.len() > 2 {
-        return Err("Valorant n'a que deux séries de lignes (intérieures et extérieures).".into());
+        return Err(
+            t("Valorant n'a que deux séries de lignes (intérieures et extérieures).").into(),
+        );
     }
-    if layers.iter().any(|l| l.anim.effect != Effect::None) {
+    if layers.iter().any(|l| l.is_animated()) {
         notes.push(
-            "Les animations ne passent pas dans Valorant : le code contient le réticule au repos."
+            t("Les animations ne passent pas dans Valorant : le code contient le réticule au repos.")
                 .into(),
         );
+    }
+    if layers.iter().any(|l| l.glow) {
+        notes.push(t("Le halo lumineux ne passe pas dans Valorant.").into());
     }
     // Les lignes intérieures sont les plus proches du centre.
     groups.sort_by(|a, b| a.0.offset.total_cmp(&b.0.offset));
@@ -379,7 +399,7 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
                 first.outline_thickness,
                 1.0,
                 6.0,
-                "Épaisseur du contour",
+                t("Épaisseur du contour"),
                 &mut notes,
             ),
         );
@@ -388,7 +408,7 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
     match dot {
         Some(d) => {
             kv("d", "1".into());
-            kv("z", fit(d.size, 1.0, 6.0, "Taille du point", &mut notes));
+            kv("z", fit(d.size, 1.0, 6.0, t("Taille du point"), &mut notes));
             kv("a", opacity(d.opacity));
         }
         None => kv("d", "0".into()),
@@ -400,9 +420,9 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
             continue;
         };
         let which = if i == 0 {
-            "Lignes intérieures"
+            t("Lignes intérieures")
         } else {
-            "Lignes extérieures"
+            t("Lignes extérieures")
         };
         kv(&k("b"), "1".into());
         kv(
@@ -411,7 +431,7 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
                 g.thickness,
                 0.0,
                 10.0,
-                &format!("{which}, épaisseur"),
+                &tf("{}, épaisseur", &[&which]),
                 &mut notes,
             ),
         );
@@ -419,14 +439,14 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
             g.length,
             0.0,
             20.0,
-            &format!("{which}, longueur"),
+            &tf("{}, longueur", &[&which]),
             &mut notes,
         );
         let vertical = fit(
             g.vertical,
             0.0,
             20.0,
-            &format!("{which}, longueur verticale"),
+            &tf("{}, longueur verticale", &[&which]),
             &mut notes,
         );
         kv(&k("l"), length.clone());
@@ -436,7 +456,7 @@ pub fn export(p: &Profile) -> Result<(String, Vec<String>), String> {
         }
         kv(
             &k("o"),
-            fit(g.offset, 0.0, 20.0, &format!("{which}, écart"), &mut notes),
+            fit(g.offset, 0.0, 20.0, &tf("{}, écart", &[&which]), &mut notes),
         );
         kv(&k("a"), opacity(g.opacity));
         kv(&k("m"), "0".into());

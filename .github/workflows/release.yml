@@ -59,6 +59,7 @@ jobs:
           New-Item -ItemType Directory -Force dist, pkg | Out-Null
           Copy-Item target/release/mire.exe pkg/mire.exe
           Copy-Item README.md pkg/README.md
+          Copy-Item README.en.md pkg/README.en.md
           Copy-Item target/release/mire.exe dist/mire.exe
           Compress-Archive -Path pkg/* -DestinationPath "dist/Mire-$env:VERSION-windows-x64.zip"
           $sums = Get-ChildItem dist -File | ForEach-Object {
@@ -70,23 +71,66 @@ jobs:
       - name: Release
         shell: pwsh
         run: |
-          $notes = @"
-          Réticule en overlay pour Windows 10 et 11 (64 bits).
+          # Nouveautés de cette version, lues dans le journal (CHANGELOG) de chaque langue.
+          function Get-Changes([string]$file) {
+            $keep = $false
+            $lines = foreach ($line in Get-Content $file -Encoding utf8) {
+              if ($line -match '^##\s') {
+                $keep = ($line.Trim() -eq "## $env:VERSION")
+                continue
+              }
+              if ($keep -and $line.Trim()) { $line.TrimEnd() }
+            }
+            if (-not $lines) { throw "Pas de section « ## $env:VERSION » dans $file." }
+            $lines -join "`n"
+          }
+          $install = @'
+          ## Installation
 
-          **Installation** : télécharge ``mire.exe`` et lance-le. Mire se range près de l'horloge ;
-          ``Ctrl + Alt + O`` ouvre les réglages. Rien à installer.
+          Réticule en overlay pour Windows 10 et 11 (64 bits). Télécharge `mire.exe` et lance-le :
+          Mire se range près de l'horloge, `Ctrl + Alt + O` ouvre les réglages. Rien à installer.
 
           L'exécutable n'est pas signé : Windows SmartScreen peut afficher « Windows a protégé votre
           ordinateur ». Clique sur « Informations complémentaires » puis « Exécuter quand même ».
-          ``SHA256SUMS.txt`` permet de vérifier que le fichier téléchargé est intact.
+          `SHA256SUMS.txt` permet de vérifier que le fichier téléchargé est intact.
 
           Vérifie que les overlays de réticule sont autorisés dans ton jeu avant de jouer en compétitif.
-          "@
+
+          ## Install
+
+          Crosshair overlay for Windows 10 and 11 (64-bit). Download `mire.exe` and run it: Mire sits
+          next to the clock, `Ctrl + Alt + O` opens the settings. Nothing to install.
+
+          The executable is not signed: Windows SmartScreen may show "Windows protected your PC".
+          Click "More info", then "Run anyway". `SHA256SUMS.txt` lets you check that the downloaded
+          file is intact.
+
+          Check that crosshair overlays are allowed in your game before playing competitively.
+          '@
+          # Les marqueurs « mire: » délimitent ce que Mire affiche dans « Quoi de neuf ».
+          $notes = @(
+            '<!-- mire:fr -->'
+            '## Nouveautés'
+            ''
+            (Get-Changes CHANGELOG.md)
+            ''
+            '<!-- mire:en -->'
+            "## What's new"
+            ''
+            (Get-Changes CHANGELOG.en.md)
+            ''
+            '<!-- mire:fin -->'
+            ''
+            $install
+          ) -join "`n"
+          Set-Content -Path notes.md -Value $notes -Encoding utf8
+          Get-Content notes.md
+
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG (Get-ChildItem dist -File).FullName --clobber
           } else {
             gh release create $env:TAG (Get-ChildItem dist -File).FullName `
-              --title "Mire $env:VERSION" --notes $notes --generate-notes --verify-tag
+              --title "Mire $env:VERSION" --notes-file notes.md --generate-notes --verify-tag
           }
           exit $LASTEXITCODE

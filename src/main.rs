@@ -8,8 +8,12 @@
 
 #![windows_subsystem = "windows"]
 
+mod backup;
+mod changelog;
 mod config;
 mod cs2;
+mod i18n;
+mod i18n_en;
 mod icon;
 mod mcp;
 mod overlay;

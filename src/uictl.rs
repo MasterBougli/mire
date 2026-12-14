@@ -25,6 +25,15 @@ pub struct UiRequest {
     pub open_add_menu: bool,
     /// Bibliothèque : fait jouer l'animation de ce réticule comme s'il était survolé.
     pub hover_preset: Option<usize>,
+    /// Fenêtre à afficher par-dessus : `news` (nouveautés), `wizard` (assistant de
+    /// démarrage) ou `none` (ferme celle qui est ouverte).
+    pub dialog: String,
+    /// Étape de l'assistant (0 à 2).
+    pub wizard_step: usize,
+    /// Éditeur : calques sélectionnés ensemble (index).
+    pub select_layers: Vec<usize>,
+    /// Profils : texte de la recherche.
+    pub search: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
